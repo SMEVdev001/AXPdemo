@@ -1,0 +1,1084 @@
+import io
+import os
+import re
+from datetime import date
+from decimal import Decimal, ROUND_DOWN
+import pandas as pd
+import pypdf
+from pypdf.generic import (
+    ArrayObject, DictionaryObject, FloatObject,
+    NameObject, NumberObject, TextStringObject
+)
+from reportlab.pdfgen import canvas as rl_canvas
+from reportlab.lib.colors import Color
+import streamlit as st
+
+# ==========================================
+# 1. CONSTANTS & TOOTH MAPPING
+# ==========================================
+UPPER_TEETH = ["18", "17", "16", "15", "14", "13", "12", "11",
+               "21", "22", "23", "24", "25", "26", "27", "28"]
+LOWER_TEETH = ["48", "47", "46", "45", "44", "43", "42", "41",
+               "31", "32", "33", "34", "35", "36", "37", "38"]
+
+UPPER_INCISORS = {"12", "11", "21", "22"}
+LOWER_INCISORS = {"42", "41", "31", "32"}
+ALL_INCISORS = UPPER_INCISORS | LOWER_INCISORS
+
+QUADRANT_PREFIX = {"UR": "1", "UL": "2", "LL": "3", "LR": "4"}
+PRIMARY_LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
+FDI_PRIMARY_TO_PERM = {"5": "1", "6": "2", "7": "3", "8": "4"}
+
+# AXP 5 Color Scheme (6 distinct colors) + kind (IPR vs Space for net cancellation preview)
+AXP5_TYPES = {
+    "Real IPR":     {"hex": "#000000", "rgb": (0.00, 0.00, 0.00), "kind": "IPR",   "dot": "⚫"},
+    "Real space":   {"hex": "#006400", "rgb": (0.00, 0.39, 0.00), "kind": "Space", "dot": "🟢"},
+    "Fake IPR":     {"hex": "#D90000", "rgb": (0.85, 0.00, 0.00), "kind": "IPR",   "dot": "🔴"},
+    "Fake space":   {"hex": "#0044CC", "rgb": (0.00, 0.27, 0.80), "kind": "Space", "dot": "🔵"},
+    "Unreal IPR":   {"hex": "#D81B60", "rgb": (0.85, 0.11, 0.38), "kind": "IPR",   "dot": "🩷"},
+    "Unreal space": {"hex": "#8B4513", "rgb": (0.55, 0.27, 0.07), "kind": "Space", "dot": "🟤"},
+}
+
+# AXP 5 Contact coordinates on Page 2 (PDF pts: 595.2 x 841.8)
+# (contact_id, (tooth_contact_x, tooth_contact_y), (label_x, label_y), align)
+AXP5_UPPER_CONTACTS = [
+    ("17-16", (371.0, 653.0), (362.0, 650.0), "right"),
+    ("16-15", (374.0, 672.0), (362.0, 669.0), "right"),
+    ("15-14", (377.5, 690.5), (362.0, 688.0), "right"),
+    ("14-13", (383.0, 707.5), (365.0, 707.0), "right"),
+    ("13-12", (392.0, 723.5), (373.0, 726.0), "right"),
+    ("12-11", (407.0, 738.0), (387.0, 743.0), "right"),
+    ("11-21", (429.0, 745.0), (429.0, 750.5), "center"),
+    ("21-22", (451.0, 738.0), (471.0, 743.0), "left"),
+    ("22-23", (466.0, 723.5), (487.0, 726.0), "left"),
+    ("23-24", (475.0, 707.5), (495.0, 707.0), "left"),
+    ("24-25", (480.5, 690.5), (497.0, 688.0), "left"),
+    ("25-26", (484.0, 672.0), (497.0, 669.0), "left"),
+    ("26-27", (487.0, 653.0), (497.0, 650.0), "left"),
+]
+
+AXP5_LOWER_CONTACTS = [
+    ("47-46", (377.5, 605.0), (365.0, 607.0), "right"),
+    ("46-45", (380.5, 586.0), (365.0, 588.0), "right"),
+    ("45-44", (384.5, 567.5), (365.0, 569.0), "right"),
+    ("44-43", (390.5, 550.5), (368.0, 550.0), "right"),
+    ("43-42", (400.0, 534.5), (376.0, 531.0), "right"),
+    ("42-41", (413.0, 519.5), (388.0, 513.0), "right"),
+    ("41-31", (430.5, 512.0), (430.5, 502.0), "center"),
+    ("31-32", (448.0, 519.5), (472.0, 513.0), "left"),
+    ("32-33", (461.0, 534.5), (486.0, 531.0), "left"),
+    ("33-34", (470.5, 550.5), (495.0, 550.0), "left"),
+    ("34-35", (476.5, 567.5), (497.0, 569.0), "left"),
+    ("35-36", (480.5, 586.0), (497.0, 588.0), "left"),
+    ("36-37", (483.5, 605.0), (497.0, 607.0), "left"),
+]
+
+AXP5_CONTACT_META = {c[0]: c for c in (AXP5_UPPER_CONTACTS + AXP5_LOWER_CONTACTS)}
+
+
+def format_axp5_label(tname: str, raw_val: str) -> str:
+    """Format AXP 5 entry as full explicit label, e.g. 'Real IPR = 0.2 mm.'."""
+    v = str(raw_val or "").strip()
+    if not v:
+        return tname
+    if tname.lower() in v.lower():
+        return v
+    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:mm\.?)?", v, re.I)
+    if m:
+        return f"{tname} = {m.group(1)} mm."
+    return f"{tname} = {v}"
+
+
+def compute_contact_net_summary(items: list[dict]) -> str | None:
+    """Calculate net cancellation between IPR and Space in the same contact."""
+    ipr_sum = Decimal("0")
+    space_sum = Decimal("0")
+    found_num = False
+    for it in items:
+        m = re.search(r"(\d+(?:\.\d+)?)", str(it.get("text", "")))
+        if not m:
+            continue
+        found_num = True
+        val = Decimal(m.group(1))
+        kind = AXP5_TYPES.get(it.get("type", ""), {}).get("kind", "IPR")
+        if kind == "IPR":
+            ipr_sum += val
+        else:
+            space_sum += val
+
+    if not found_num or (ipr_sum == 0 and space_sum == 0):
+        return None
+    if ipr_sum > 0 and space_sum > 0:
+        net = space_sum - ipr_sum
+        if net == 0:
+            return f"⚖️ หักล้างพอดี 0 mm. (IPR {ipr_sum:.1f} vs Space {space_sum:.1f})"
+        elif net > 0:
+            return f"⚖️ หักล้างแล้วเหลือ Space {net:.1f} mm. (Space {space_sum:.1f} − IPR {ipr_sum:.1f})"
+        else:
+            return f"⚖️ หักล้างแล้วเหลือ IPR {abs(net):.1f} mm. (IPR {ipr_sum:.1f} − Space {space_sum:.1f})"
+    return None
+
+
+def map_tooth_to_fdi(token: str) -> str | None:
+    t = token.strip().upper()
+    if not t:
+        return None
+    m = re.fullmatch(r"(UR|UL|LR|LL)([1-8])", t)
+    if m:
+        return QUADRANT_PREFIX[m.group(1)] + m.group(2)
+    m = re.fullmatch(r"(UR|UL|LR|LL)([A-E])", t)
+    if m:
+        return QUADRANT_PREFIX[m.group(1)] + PRIMARY_LETTER_TO_NUM[m.group(2)]
+    if re.fullmatch(r"[1-4][1-8]", t):
+        return t
+    if re.fullmatch(r"[5-8][1-5]", t):
+        return FDI_PRIMARY_TO_PERM[t[0]] + t[1]
+    return None
+
+
+# ==========================================
+# 2. CLINCHECK CLIPBOARD PARSER
+# ==========================================
+ROW_PATTERNS = {
+    "ie": re.compile(r"^extrusion\s*/?\s*intrusion", re.I),
+    "rel_ie": re.compile(r"^relative\s+ext", re.I),
+    "bl": re.compile(r"^translation.*(buccal|b/l)", re.I),
+    "md": re.compile(r"^translation.*(mesial|m/d)", re.I),
+    "rot": re.compile(r"^rotation", re.I),
+    "ang": re.compile(r"^angulation", re.I),
+    "inc": re.compile(r"^inclination", re.I),
+}
+
+
+def parse_clincheck_table(raw_text: str) -> dict[str, dict[str, str]]:
+    result = {k: {} for k in ROW_PATTERNS}
+    if not raw_text or not raw_text.strip():
+        return result
+
+    lines = [ln.rstrip("\r\n") for ln in raw_text.strip().splitlines() if ln.strip()]
+    tooth_cols: list[str | None] = []
+
+    for ln in lines:
+        parts = [p.strip() for p in ln.split("\t")]
+        if len(parts) < 2:
+            continue
+        if parts[0].lower().startswith("teeth"):
+            tooth_cols = [map_tooth_to_fdi(tok) for tok in parts[1:]]
+            continue
+        if not tooth_cols:
+            mapped = [map_tooth_to_fdi(tok) for tok in parts[1:]]
+            if sum(1 for x in mapped if x is not None) >= 4:
+                tooth_cols = mapped
+                continue
+        if not tooth_cols:
+            continue
+
+        label = parts[0]
+        values = parts[1:]
+        for key, pattern in ROW_PATTERNS.items():
+            if pattern.search(label):
+                for fdi, val in zip(tooth_cols, values):
+                    if fdi and val and val != "-":
+                        result[key][fdi] = val
+                break
+    return result
+
+
+# ==========================================
+# 3. SIGNED VALUE HELPERS (EXACT DECIMAL)
+# ==========================================
+def parse_signed(val_str: str, pos_dir: str, neg_dir: str) -> Decimal | None:
+    if not val_str:
+        return None
+    s = str(val_str).strip().upper()
+    if not s or s == "-":
+        return None
+    if s in ("0", "0.0", "0.00"):
+        return Decimal("0")
+    m = re.match(rf"^([+-]?\d+(?:\.\d+)?)\s*([{pos_dir}{neg_dir}])?$", s)
+    if not m:
+        return None
+    num = Decimal(m.group(1))
+    d = m.group(2)
+    if d == neg_dir:
+        return -abs(num)
+    if d == pos_dir:
+        return abs(num)
+    return num
+
+
+def format_signed(val: Decimal | None, pos_dir: str, neg_dir: str, trunc1: bool = True, show_zero: bool = True) -> str:
+    if val is None:
+        return ""
+    if trunc1:
+        val = val.quantize(Decimal("0.1"), rounding=ROUND_DOWN)
+    if val == 0:
+        return "0" if show_zero else ""
+    mag = f"{abs(val):.1f}"
+    return f"{mag} {pos_dir}" if val > 0 else f"{mag} {neg_dir}"
+
+
+def format_deg(val: Decimal | None, pos_dir: str = "M", neg_dir: str = "D", show_zero: bool = True) -> str:
+    if val is None:
+        return ""
+    if val == 0:
+        return "0" if show_zero else ""
+    a = abs(val).quantize(Decimal("0.1"), rounding=ROUND_DOWN)
+    mag = str(int(a)) if a == int(a) else f"{a:.1f}"
+    return f"{mag} {pos_dir}" if val > 0 else f"{mag} {neg_dir}"
+
+
+def trunc1(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.1"), rounding=ROUND_DOWN)
+
+
+# ==========================================
+# 4. AXP 1 CALCULATOR (ROOT M-D & ROOT B-L)
+# ==========================================
+def axp1_standard_xc(target_abs: Decimal, trigger: Decimal, limit: Decimal) -> tuple[Decimal, Decimal]:
+    if target_abs < trigger:
+        return Decimal("0"), target_abs
+    raw_new = trunc1(target_abs / Decimal("0.6"))
+    xc = raw_new - target_abs
+    if xc > limit:
+        xc = limit
+    return xc, target_abs + xc
+
+
+def compute_axp1(
+    root_md: dict[str, str],
+    root_bl: dict[str, str],
+    extract_upper: bool = False,
+    extract_lower: bool = False,
+) -> dict:
+    md_xc, md_new, md_xc_signed = {}, {}, {}
+
+    for t, val_str in root_md.items():
+        v = parse_signed(val_str, "M", "D")
+        if v is None:
+            continue
+        xc_abs, new_abs = axp1_standard_xc(abs(v), Decimal("0.75"), Decimal("2.0"))
+        if xc_abs > 0:
+            sign = Decimal("1") if v > 0 else Decimal("-1")
+            md_xc_signed[t] = xc_abs * sign
+            md_xc[t] = format_signed(xc_abs * sign, "M", "D")
+            md_new[t] = format_signed(new_abs * sign, "M", "D")
+        else:
+            md_xc_signed[t] = Decimal("0")
+
+    bl_xc1, bl_new1, bl_new1_signed = {}, {}, {}
+    for t, val_str in root_bl.items():
+        v = parse_signed(val_str, "B", "L")
+        if v is None:
+            continue
+        is_incisor = t in ALL_INCISORS
+        if v > 0:
+            trigger = Decimal("2.0") if is_incisor else Decimal("1.0")
+            limit = Decimal("1.0")
+        else:
+            trigger = Decimal("2.0")
+            limit = Decimal("2.0")
+
+        xc_abs, new_abs = axp1_standard_xc(abs(v), trigger, limit)
+        if xc_abs > 0:
+            sign = Decimal("1") if v > 0 else Decimal("-1")
+            bl_xc1[t] = format_signed(xc_abs * sign, "B", "L")
+            bl_new1[t] = format_signed(new_abs * sign, "B", "L")
+            bl_new1_signed[t] = new_abs * sign
+        else:
+            bl_new1_signed[t] = v
+
+    bl_xc2, bl_new2 = {}, {}
+
+    def apply_step2(extract_flag: bool, molars: tuple[str, str], incisors: set[str]):
+        if not extract_flag:
+            return
+        m_pos = [md_xc_signed.get(m, Decimal("0")) for m in molars if md_xc_signed.get(m, Decimal("0")) > 0]
+        if not m_pos:
+            return
+        xc2_signed = -max(m_pos)
+        for inc in incisors:
+            if inc not in root_bl and inc not in bl_new1_signed:
+                continue
+            base = bl_new1_signed.get(inc, Decimal("0"))
+            bl_xc2[inc] = format_signed(xc2_signed, "B", "L")
+            bl_new2[inc] = format_signed(base + xc2_signed, "B", "L")
+
+    apply_step2(extract_upper, ("16", "26"), UPPER_INCISORS)
+    apply_step2(extract_lower, ("46", "36"), LOWER_INCISORS)
+
+    return {
+        "md_xc": md_xc, "md_new": md_new,
+        "bl_xc1": bl_xc1, "bl_new1": bl_new1,
+        "bl_xc2": bl_xc2, "bl_new2": bl_new2,
+    }
+
+
+# ==========================================
+# 5. AXP 2 CALCULATOR (I-E STEP 1 + SUM + WARNINGS)
+# ==========================================
+def compute_ie_average(val_a: str, val_b: str) -> str:
+    a = parse_signed(val_a, "E", "I")
+    b = parse_signed(val_b, "E", "I")
+    if a is not None and b is not None:
+        return format_signed((a + b) / Decimal("2"), "E", "I", trunc1=True, show_zero=True)
+    if a is not None:
+        return format_signed(a, "E", "I", trunc1=True, show_zero=True)
+    if b is not None:
+        return format_signed(b, "E", "I", trunc1=True, show_zero=True)
+    return ""
+
+
+def compute_axp2_arch_step1(
+    arch_teeth: list[str],
+    ie_map: dict[str, str],
+    right_refs: tuple[str, str],
+    left_refs: tuple[str, str],
+    incisors: set[str],
+    avg_1b_str: str,
+) -> dict:
+    ref_r = right_refs[0] if right_refs[0] in ie_map else (right_refs[1] if right_refs[1] in ie_map else None)
+    ref_l = left_refs[0] if left_refs[0] in ie_map else (left_refs[1] if left_refs[1] in ie_map else None)
+    ref_r_val = parse_signed(ie_map[ref_r], "E", "I") if ref_r else Decimal("0")
+    ref_l_val = parse_signed(ie_map[ref_l], "E", "I") if ref_l else Decimal("0")
+    avg_1b_val = parse_signed(avg_1b_str, "E", "I") or Decimal("0")
+
+    diffs_clicks: dict[str, Decimal] = {}
+    for t in arch_teeth:
+        if t not in ie_map:
+            continue
+        val = parse_signed(ie_map[t], "E", "I")
+        if val is None:
+            continue
+        if t in (ref_r, ref_l):
+            diffs_clicks[t] = Decimal("0")
+        elif t in incisors:
+            diffs_clicks[t] = (val - avg_1b_val) * Decimal("10")
+        elif ref_r and t[0] == ref_r[0]:
+            diffs_clicks[t] = (val - ref_r_val) * Decimal("10")
+        elif ref_l and t[0] == ref_l[0]:
+            diffs_clicks[t] = (val - ref_l_val) * Decimal("10")
+
+    max_diff = max((abs(d) for d in diffs_clicks.values()), default=Decimal("0"))
+    bin_w = Decimal("3") if max_diff <= Decimal("20") else (max_diff - Decimal("5")) / Decimal("5")
+
+    xc1: dict[str, str] = {}
+    for t, d in diffs_clicks.items():
+        ad = abs(d)
+        if ad >= Decimal("5"):
+            clicks = min(int(((ad - Decimal("5")) / bin_w).to_integral_value(rounding=ROUND_DOWN)) + 1, 5)
+            sign = Decimal("1") if d > 0 else Decimal("-1")
+            xc1[t] = format_signed((Decimal(clicks) * sign) / Decimal("10"), "E", "I")
+
+    canting_diff = abs(ref_r_val - ref_l_val) if (ref_r and ref_l) else Decimal("0")
+    return {
+        "xc1": xc1, "max_diff": max_diff, "bin_w": bin_w,
+        "canting_diff": canting_diff, "canting_alert": canting_diff >= Decimal("1.0"),
+    }
+
+
+def compute_axp2_totals_and_warnings(
+    arch_teeth: list[str],
+    ie_map: dict[str, str],
+    xc1: dict[str, str],
+    xc2: dict[str, str],
+    xc3: dict[str, str],
+    centrals: tuple[str, str],
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    sum_xc, new_mod, sum_signed, warnings = {}, {}, {}, []
+    for t in arch_teeth:
+        if t not in ie_map and t not in xc1 and t not in xc2 and t not in xc3:
+            continue
+        end_v = parse_signed(ie_map.get(t, ""), "E", "I") or Decimal("0")
+        total = (
+            (parse_signed(xc1.get(t, ""), "E", "I") or Decimal("0"))
+            + (parse_signed(xc2.get(t, ""), "E", "I") or Decimal("0"))
+            + (parse_signed(xc3.get(t, ""), "E", "I") or Decimal("0"))
+        )
+        sum_signed[t] = total
+        if total != 0:
+            sum_xc[t] = format_signed(total, "E", "I")
+            new_mod[t] = format_signed(end_v + total, "E", "I")
+
+    present = [t for t in arch_teeth if t in ie_map]
+    for i in range(len(present) - 1):
+        t1, t2 = present[i], present[i + 1]
+        diff = abs(sum_signed.get(t1, Decimal("0")) - sum_signed.get(t2, Decimal("0")))
+        if diff >= Decimal("0.8"):
+            warnings.append(f"⚠️ ซี่ {t1}–{t2}: รวม XC ต่างกัน {diff:.1f} mm (≥ 0.8 mm เสี่ยงใส่ไม่ลง)")
+
+    c1, c2 = centrals
+    if c1 in ie_map and c2 in ie_map:
+        cdiff = abs(sum_signed.get(c1, Decimal("0")) - sum_signed.get(c2, Decimal("0")))
+        if cdiff >= Decimal("0.3"):
+            warnings.append(f"⚠️ ฟันหน้ากลาง {c1}–{c2}: รวม XC ต่างกัน {cdiff:.1f} mm (≥ 0.3 mm เสี่ยงเห็นเป็น step)")
+
+    return sum_xc, new_mod, warnings
+
+
+# ==========================================
+# 6. AXP 4 CALCULATOR (CROWN B-L & ROTATION)
+# ==========================================
+def compute_axp4_rotation(
+    crown_rot: dict[str, str],
+    rot_overrides: dict[str, str] | None = None,
+) -> dict:
+    xc_rot, new_rot, red_teeth, warnings = {}, {}, set(), []
+    for t, val_str in crown_rot.items():
+        v = parse_signed(val_str, "M", "D")
+        if v is None:
+            continue
+        av = abs(v)
+        sign = Decimal("1") if v > 0 else Decimal("-1")
+        dir_str = "M" if v > 0 else "D"
+
+        if av > Decimal("15"):
+            red_teeth.add(t)
+            ov = (rot_overrides or {}).get(t, "").strip()
+            if ov:
+                ov_v = parse_signed(ov, "M", "D")
+                if ov_v is not None and ov_v != 0:
+                    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", ov):
+                        ov_v = abs(ov_v) * sign
+                    if abs(ov_v) > Decimal("8"):
+                        warnings.append(f"🛑 ซี่ {t}: XC Rotation = {abs(ov_v):.1f}° เกินกฎสูงสุด 8 คลิก!")
+                    xc_rot[t] = format_deg(ov_v, "M", "D")
+                    new_rot[t] = format_deg(v + ov_v, "M", "D")
+        elif av >= Decimal("5"):
+            if av < Decimal("7"):
+                clicks = Decimal("1")
+            elif av < Decimal("9"):
+                clicks = Decimal("2")
+            elif av < Decimal("11"):
+                clicks = Decimal("3")
+            elif av < Decimal("13"):
+                clicks = Decimal("4")
+            else:
+                clicks = Decimal("5")
+            xc_rot[t] = f"{int(clicks)} {dir_str}"
+            new_rot[t] = format_deg(v + clicks * sign, "M", "D")
+
+    return {"xc_rot": xc_rot, "new_rot": new_rot, "red_teeth": red_teeth, "warnings": warnings}
+
+
+def compute_axp4_bl(
+    arch_teeth: list[str],
+    crown_bl: dict[str, str],
+    bl_xc_input: dict[str, str],
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    xc_out, new_out, xc_signed, warnings = {}, {}, {}, []
+    for t in arch_teeth:
+        end_v = parse_signed(crown_bl.get(t, ""), "B", "L")
+        xc_v = parse_signed(bl_xc_input.get(t, ""), "B", "L")
+        if xc_v is not None and xc_v != 0:
+            xc_signed[t] = xc_v
+            xc_out[t] = format_signed(xc_v, "B", "L")
+            new_out[t] = format_signed((end_v or Decimal("0")) + xc_v, "B", "L")
+
+    present = [t for t in arch_teeth if t in crown_bl]
+    for i in range(len(present) - 1):
+        t1, t2 = present[i], present[i + 1]
+        diff = abs(xc_signed.get(t1, Decimal("0")) - xc_signed.get(t2, Decimal("0")))
+        if diff >= Decimal("0.8"):
+            warnings.append(f"⚠️ Crown B-L ซี่ {t1}–{t2}: XC ต่างกัน {diff:.1f} mm (≥ 0.8 mm)")
+
+    return xc_out, new_out, warnings
+
+
+# ==========================================
+# 7. AXP 5 EDITABLE PDF FIELDS & SVG PREVIEW
+# ==========================================
+def build_axp5_legend_overlay_pdf(page_w: float = 595.2, page_h: float = 841.8) -> bytes:
+    """Compact color key legend placed in clean whitespace between AXP 3 and AXP 5."""
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(page_w, page_h))
+    c.setFont("Helvetica-Bold", 5.8)
+    lx_leg, ly_leg = 216.0, 560.0
+    c.setFillColor(Color(0.35, 0.35, 0.35))
+    c.drawString(lx_leg, ly_leg + 8, "AXP 5 Color Key:")
+    for idx, (tname, meta) in enumerate(AXP5_TYPES.items()):
+        r, g, b = meta["rgb"]
+        c.setFillColor(Color(r, g, b))
+        c.drawString(lx_leg, ly_leg - idx * 7.8, f"■ {tname}")
+    c.save()
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, list[dict]]):
+    """
+    Create interactive, editable AcroForm Text Fields (/Tx) for ALL 26 contacts in AXP 5 on Page 2:
+      - Active contacts: 1 color-coded single-line editable field per entry + 1 blank extra field to add more
+      - Empty contacts: 1 transparent multiline editable field so the instructor can click & add anywhere
+    Editing numbers, adding new lines, or clearing/deleting lines works directly inside the PDF!
+    """
+    page = writer.pages[1]
+    if "/Annots" not in page:
+        page[NameObject("/Annots")] = ArrayObject()
+    annots = page["/Annots"]
+    if isinstance(annots, pypdf.generic.IndirectObject):
+        annots = annots.get_object()
+
+    acro_ref = writer._root_object.get("/AcroForm")
+    acro = acro_ref.get_object() if isinstance(acro_ref, pypdf.generic.IndirectObject) else acro_ref
+    fields_arr = acro["/Fields"]
+    if isinstance(fields_arr, pypdf.generic.IndirectObject):
+        fields_arr = fields_arr.get_object()
+
+    box_w = 88.0
+    line_h = 8.4
+    font_sz = 6.0
+
+    def _add_tx(name: str, rect: list[float], value: str, rgb: tuple[float, float, float], align_q: int, multiline: bool = False):
+        r, g, b = rgb
+        ff = 4096 if multiline else 0
+        annot = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Tx"),
+            NameObject("/T"): TextStringObject(name),
+            NameObject("/V"): TextStringObject(value),
+            NameObject("/Rect"): ArrayObject([FloatObject(round(v, 2)) for v in rect]),
+            NameObject("/F"): NumberObject(4),
+            NameObject("/Ff"): NumberObject(ff),
+            NameObject("/Q"): NumberObject(align_q),
+            NameObject("/DA"): TextStringObject(f"/Helv {font_sz:.1f} Tf {r:.2f} {g:.2f} {b:.2f} rg"),
+            NameObject("/Border"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(0)]),
+            NameObject("/MK"): DictionaryObject(),
+            NameObject("/P"): page.indirect_reference,
+        })
+        ref = writer._add_object(annot)
+        annots.append(ref)
+        fields_arr.append(ref)
+
+    for cid, _, (lx, ly), align in (AXP5_UPPER_CONTACTS + AXP5_LOWER_CONTACTS):
+        items = (axp5_entries or {}).get(cid, [])
+        if align == "right":
+            x0, x1, q = lx - box_w, lx, 2
+        elif align == "left":
+            x0, x1, q = lx, lx + box_w, 0
+        else:
+            x0, x1, q = lx - box_w / 2.0, lx + box_w / 2.0, 1
+
+        # Clamp within page margins [210 .. 590]
+        if x1 > 590.0:
+            x0 -= (x1 - 590.0)
+            x1 = 590.0
+        if x0 < 210.0:
+            x1 += (210.0 - x0)
+            x0 = 210.0
+
+        if items:
+            # Create one color-coded editable line per entry + 1 blank line for adding
+            n = len(items)
+            if cid == "11-21":
+                top_y = ly + n * line_h
+            elif cid == "41-31":
+                top_y = ly + line_h * 0.5
+            else:
+                top_y = ly + (n * line_h) / 2.0
+
+            for i, it in enumerate(items):
+                tname = it.get("type", "Real IPR")
+                meta = AXP5_TYPES.get(tname, AXP5_TYPES["Real IPR"])
+                lbl = format_axp5_label(tname, it.get("text", ""))
+                y1 = top_y - i * line_h
+                y0 = y1 - line_h
+                _add_tx(f"axp5_{cid}_L{i+1}", [x0, y0, x1, y1], lbl, meta["rgb"], q, multiline=False)
+
+            # Extra blank editable line so instructor can add a line right next to existing ones
+            y1_ex = top_y - n * line_h
+            y0_ex = y1_ex - line_h
+            _add_tx(f"axp5_{cid}_add", [x0, y0_ex, x1, y1_ex], "", (0.0, 0.0, 0.0), q, multiline=False)
+        else:
+            # Empty contact -> transparent multiline editable box so instructor can click & type directly
+            h_empty = 15.0
+            if cid == "11-21":
+                y0, y1 = ly - 2.0, ly + h_empty - 2.0
+            elif cid == "41-31":
+                y0, y1 = ly - h_empty + 4.0, ly + 4.0
+            else:
+                y0, y1 = ly - h_empty / 2.0, ly + h_empty / 2.0
+            _add_tx(f"axp5_{cid}_note", [x0, y0, x1, y1], "", (0.0, 0.0, 0.0), q, multiline=True)
+
+
+def render_axp5_svg(axp5_entries: dict[str, list[dict]]) -> str:
+    """Render a live SVG arch preview of AXP 5 entries with full labels."""
+    def sx(x_pdf):
+        return (x_pdf - 210.0) * 1.55
+
+    def sy(y_pdf):
+        return (778.0 - y_pdf) * 1.48
+
+    parts = [
+        '<svg viewBox="0 0 610 440" width="100%" style="max-width:640px; background:#fff; border:1px solid #e5e7eb; border-radius:10px;">',
+        '<text x="335" y="20" text-anchor="middle" font-size="13" font-weight="bold" fill="#eab308">AXP 5: Fake IPR\'s + Fake Spaces (Live Preview)</text>',
+        f'<path d="M {sx(371):.1f} {sy(642):.1f} Q {sx(375):.1f} {sy(745):.1f} {sx(429):.1f} {sy(745):.1f} Q {sx(483):.1f} {sy(745):.1f} {sx(487):.1f} {sy(642):.1f}" fill="none" stroke="#d6d3d1" stroke-width="14" stroke-linecap="round"/>',
+        f'<path d="M {sx(378):.1f} {sy(616):.1f} Q {sx(382):.1f} {sy(512):.1f} {sx(430.5):.1f} {sy(512):.1f} Q {sx(479):.1f} {sy(512):.1f} {sx(483):.1f} {sy(616):.1f}" fill="none" stroke="#d6d3d1" stroke-width="14" stroke-linecap="round"/>',
+        f'<text x="{sx(429):.1f}" y="{sy(685):.1f}" text-anchor="middle" font-size="11" fill="#78716c">UPPER (U)</text>',
+        f'<text x="{sx(430.5):.1f}" y="{sy(570):.1f}" text-anchor="middle" font-size="11" fill="#78716c">LOWER (L)</text>',
+    ]
+
+    for cid, (tx, ty), (lx, ly), align in (AXP5_UPPER_CONTACTS + AXP5_LOWER_CONTACTS):
+        items = axp5_entries.get(cid, [])
+        cx, cy = sx(tx), sy(ty)
+        ax, ay = sx(lx), sy(ly)
+        if items:
+            parts.append(f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ax:.1f}" y2="{ay:.1f}" stroke="#9ca3af" stroke-width="1"/>')
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.0" fill="#374151"/>')
+            anchor = "end" if align == "right" else ("start" if align == "left" else "middle")
+            dx = -3 if align == "right" else (3 if align == "left" else 0)
+            n = len(items)
+            lh = 11.5
+            start_y = ay - ((n - 1) * lh) / 2.0 + 3
+            if cid == "11-21":
+                start_y = ay - (n - 1) * lh
+            elif cid == "41-31":
+                start_y = ay + 6
+            for i, it in enumerate(items):
+                tname = it.get("type", "Real IPR")
+                col = AXP5_TYPES.get(tname, AXP5_TYPES["Real IPR"])["hex"]
+                txt = format_axp5_label(tname, it.get("text", "")).replace("&", "&amp;").replace("<", "&lt;")
+                parts.append(
+                    f'<text x="{ax + dx:.1f}" y="{start_y + i * lh:.1f}" text-anchor="{anchor}" '
+                    f'font-size="9.5" font-weight="bold" fill="{col}">{txt}</text>'
+                )
+        else:
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="2.0" fill="#a8a29e"/>')
+
+    for idx, (tname, meta) in enumerate(AXP5_TYPES.items()):
+        parts.append(
+            f'<text x="12" y="{315 + idx * 15}" font-size="10" font-weight="bold" fill="{meta["hex"]}">■ {tname}</text>'
+        )
+
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+# ==========================================
+# 8. PDF FIELD BUILDER & WRITER
+# ==========================================
+def build_all_pdf_fields(
+    meta: dict,
+    root_data: dict[str, dict[str, str]],
+    crown_data: dict[str, dict[str, str]],
+    axp1_res: dict,
+    ie_summary: dict,
+    axp2_u: dict,
+    axp2_l: dict,
+    axp4_bl_u: tuple,
+    axp4_bl_l: tuple,
+    axp4_rot_res: dict,
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    p1, p2, red_fields = {}, {}, set()
+
+    for prefix, target in [("p1", p1), ("p2", p2)]:
+        target[f"{prefix}_pt_name"] = meta.get("pt_name", "")
+        target[f"{prefix}_hn"] = meta.get("hn", "")
+        target[f"{prefix}_aligner_set"] = meta.get("aligner_set", "")
+        target[f"{prefix}_date"] = meta.get("date_str", "")
+
+    root_md, root_bl = root_data.get("md", {}), root_data.get("bl", {})
+    for arch, teeth in [("U", UPPER_TEETH), ("L", LOWER_TEETH)]:
+        for t in teeth:
+            if t in root_md:
+                p1[f"axp1_rootMD_{arch}_end_result_{t}"] = root_md[t]
+            if t in axp1_res["md_xc"]:
+                p1[f"axp1_rootMD_{arch}_xc_{t}"] = axp1_res["md_xc"][t]
+            if t in axp1_res["md_new"]:
+                p1[f"axp1_rootMD_{arch}_new_mod_{t}"] = axp1_res["md_new"][t]
+
+            if t in root_bl:
+                p1[f"axp1_rootBL_{arch}_end_result_{t}"] = root_bl[t]
+            if t in axp1_res["bl_xc1"]:
+                p1[f"axp1_rootBL_{arch}_xc1_{t}"] = axp1_res["bl_xc1"][t]
+            if t in axp1_res["bl_new1"]:
+                p1[f"axp1_rootBL_{arch}_new_mod1_{t}"] = axp1_res["bl_new1"][t]
+            if t in axp1_res["bl_xc2"]:
+                p1[f"axp1_rootBL_{arch}_xc2_{t}"] = axp1_res["bl_xc2"][t]
+            if t in axp1_res["bl_new2"]:
+                p1[f"axp1_rootBL_{arch}_new_mod2_{t}"] = axp1_res["bl_new2"][t]
+
+    p1["axp2_sum_U_16"] = ie_summary.get("16", "")
+    p1["axp2_sum_U_26"] = ie_summary.get("26", "")
+    p1["axp2_sum_U_avg"] = ie_summary.get("u_avg", "")
+    p1["axp2_sum_L_46"] = ie_summary.get("46", "")
+    p1["axp2_sum_L_36"] = ie_summary.get("36", "")
+    p1["axp2_sum_L_avg"] = ie_summary.get("l_avg", "")
+
+    ie_map = root_data.get("ie") or crown_data.get("ie") or {}
+    for arch, teeth, res in [("U", UPPER_TEETH, axp2_u), ("L", LOWER_TEETH, axp2_l)]:
+        for t in teeth:
+            if t in ie_map:
+                p1[f"axp2_IE_{arch}_end_result_{t}"] = ie_map[t]
+            if t in res["xc1"]:
+                p1[f"axp2_IE_{arch}_xc1_{t}"] = res["xc1"][t]
+            if t in res["xc2"] and res["xc2"][t]:
+                p1[f"axp2_IE_{arch}_xc2_{t}"] = res["xc2"][t]
+            if t in res["xc3"] and res["xc3"][t]:
+                p1[f"axp2_IE_{arch}_xc3_{t}"] = res["xc3"][t]
+            if t in res["sum_xc"]:
+                p1[f"axp2_IE_{arch}_sum_xc_{t}"] = res["sum_xc"][t]
+            if t in res["new_mod"]:
+                p1[f"axp2_IE_{arch}_new_mod_{t}"] = res["new_mod"][t]
+
+    crown_bl, crown_rot = crown_data.get("bl", {}), crown_data.get("rot", {})
+    for arch, teeth, (bl_xc, bl_new, _) in [("U", UPPER_TEETH, axp4_bl_u), ("L", LOWER_TEETH, axp4_bl_l)]:
+        for t in teeth:
+            if t in crown_bl:
+                p2[f"axp4_crown_{arch}_end_BL_{t}"] = crown_bl[t]
+            if t in bl_xc:
+                p2[f"axp4_crown_{arch}_xc_BL_{t}"] = bl_xc[t]
+            if t in bl_new:
+                p2[f"axp4_crown_{arch}_new_mod_BL_{t}"] = bl_new[t]
+
+            if t in crown_rot:
+                fname_end = f"axp4_crown_{arch}_end_Rot_{t}"
+                fname_xc = f"axp4_crown_{arch}_xc_Rot_{t}"
+                fname_new = f"axp4_crown_{arch}_new_mod_Rot_{t}"
+                p2[fname_end] = crown_rot[t]
+                if t in axp4_rot_res["xc_rot"]:
+                    p2[fname_xc] = axp4_rot_res["xc_rot"][t]
+                if t in axp4_rot_res["new_rot"]:
+                    p2[fname_new] = axp4_rot_res["new_rot"][t]
+                if t in axp4_rot_res["red_teeth"]:
+                    red_fields.update([fname_end, fname_xc, fname_new])
+
+    return p1, p2, red_fields
+
+
+def fill_pdf_bytes(
+    template_source,
+    p1_values: dict[str, str],
+    p2_values: dict[str, str],
+    red_fields: set[str] | None = None,
+    axp5_entries: dict[str, list[dict]] | None = None,
+) -> bytes:
+    """
+    Populate fillable PDF:
+      - Auto-fit AXP 4 font size to 7pt so rotation directions (M/D) never clip
+      - Color >15 deg rotation fields RED
+      - Add editable color-coded AcroForm fields for ALL 26 AXP 5 contacts
+    """
+    writer = pypdf.PdfWriter(clone_from=template_source)
+    writer.update_page_form_field_values(writer.pages[0], p1_values)
+    writer.update_page_form_field_values(writer.pages[1], p2_values)
+
+    red_set = red_fields or set()
+    for page in writer.pages:
+        annots = page.get("/Annots") or []
+        if isinstance(annots, pypdf.generic.IndirectObject):
+            annots = annots.get_object()
+        for ref in annots:
+            annot = ref.get_object()
+            name = str(annot.get("/T", ""))
+            if name.startswith("axp4_crown_"):
+                if name in red_set:
+                    annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 1 0 0 rg")
+                else:
+                    annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 0 g")
+            elif name in red_set:
+                annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 1 0 0 rg")
+
+    # Add compact Color Key legend + editable AcroForm text fields for all 26 AXP 5 contacts
+    legend_reader = pypdf.PdfReader(io.BytesIO(build_axp5_legend_overlay_pdf()))
+    writer.pages[1].merge_page(legend_reader.pages[0])
+    add_editable_axp5_fields(writer, axp5_entries or {})
+
+    writer.set_need_appearances_writer()
+    buf = io.BytesIO()
+    writer.write(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# ==========================================
+# 9. STREAMLIT UI
+# ==========================================
+def render_contact_popover(cid: str):
+    entries = st.session_state.axp5_entries.get(cid, [])
+    btn_label = f"➕ {cid}" if not entries else f"✏️ {cid} ({len(entries)})"
+    with st.popover(btn_label, use_container_width=True):
+        st.markdown(f"**ช่องระหว่างซี่ `{cid}`**")
+        if entries:
+            for idx, item in enumerate(entries):
+                meta = AXP5_TYPES.get(item["type"], AXP5_TYPES["Real IPR"])
+                full_lbl = format_axp5_label(item["type"], item["text"])
+                c_txt, c_del = st.columns([4, 1])
+                c_txt.markdown(
+                    f'<span style="color:{meta["hex"]}; font-weight:700;">{meta["dot"]} {full_lbl}</span>',
+                    unsafe_allow_html=True,
+                )
+                if c_del.button("🗑️", key=f"del_{cid}_{idx}", help="ลบรายการนี้"):
+                    st.session_state.axp5_entries[cid].pop(idx)
+                    st.rerun()
+
+            net_msg = compute_contact_net_summary(entries)
+            if net_msg:
+                st.caption(net_msg)
+            st.divider()
+
+        type_opts = list(AXP5_TYPES.keys())
+        sel_type = st.selectbox(
+            "ประเภท (สีข้อความ)",
+            type_opts,
+            format_func=lambda k: f'{AXP5_TYPES[k]["dot"]} {k}',
+            key=f"sel_{cid}",
+        )
+        val_txt = st.text_input(
+            "ค่า (พิมพ์แค่ตัวเลข เช่น 0.2 ระบบจะเติมเป็น '... = 0.2 mm.' ให้)",
+            key=f"txt_{cid}",
+            placeholder="เช่น 0.2",
+        )
+        if st.button("➕ เพิ่มบรรทัดนี้", key=f"add_{cid}", type="primary", use_container_width=True):
+            if cid not in st.session_state.axp5_entries:
+                st.session_state.axp5_entries[cid] = []
+            st.session_state.axp5_entries[cid].append({
+                "type": sel_type,
+                "text": val_txt.strip(),
+            })
+            st.rerun()
+
+
+def main():
+    st.set_page_config(
+        page_title="AA010 Xtra Correction Chart — Full AXP App (v6)",
+        page_icon="🦷",
+        layout="wide",
+    )
+
+    if "axp5_entries" not in st.session_state:
+        st.session_state.axp5_entries = {}
+
+    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v6)")
+    st.caption("AXP 1 + AXP 2 + AXP 4 (ทิศ M/D ครบไม่ตัดขอบ) + AXP 5 (คลิกแก้/เพิ่ม/ลบได้โดยตรงในไฟล์ PDF)")
+
+    default_template = "AA010_Xtra_Correction_Chart_Fillable.pdf"
+    with st.sidebar:
+        st.header("⚙️ ตั้งค่าไฟล์แม่แบบ & เคส")
+        uploaded_tpl = st.file_uploader("อัปโหลดไฟล์แม่แบบ Fillable PDF", type=["pdf"])
+        if uploaded_tpl is not None:
+            template_source = uploaded_tpl
+            st.success(f"ใช้ไฟล์ที่อัปโหลด: {uploaded_tpl.name}")
+        elif os.path.exists(default_template):
+            template_source = default_template
+            st.success(f"พบไฟล์แม่แบบอัตโนมัติ: {default_template}")
+        else:
+            template_source = None
+            st.warning(f"ไม่พบ `{default_template}` กรุณาอัปโหลดด้านบน")
+
+        st.divider()
+        st.subheader("🦷 ตัวเลือกเคสถอน (AXP 1 ขั้น 2)")
+        extract_upper = st.checkbox("เคสถอนฟันบน (เติม Root L ฟันหน้าบน)", value=False)
+        extract_lower = st.checkbox("เคสถอนฟันล่าง (เติม Root L ฟันหน้าล่าง)", value=False)
+
+        st.divider()
+        st.subheader("🎨 โค้ดสี AXP 5")
+        for tname, meta in AXP5_TYPES.items():
+            st.markdown(
+                f'<span style="color:{meta["hex"]}; font-weight:700;">■ {tname} = ... mm.</span>',
+                unsafe_allow_html=True,
+            )
+
+    # 1. Patient Info
+    st.subheader("1. ข้อมูลคนไข้")
+    c1, c2, c3, c4 = st.columns([3, 2, 1.5, 1.5])
+    pt_name = c1.text_input("Pt's name", placeholder="ชื่อ-นามสกุล คนไข้")
+    hn = c2.text_input("HN", placeholder="เช่น HN-12345")
+    aligner_set = c3.text_input("Aligner set no.", placeholder="เช่น 1")
+    date_str = c4.text_input("Date", value=date.today().strftime("%d/%m/%Y"))
+
+    # 2. Clipboard Paste
+    st.subheader("2. วางข้อมูลจาก ClinCheck Clipboard")
+    col_r, col_c = st.columns(2)
+    root_raw = col_r.text_area("ตาราง Root (Paste)", height=160, placeholder="วางตาราง Root ที่นี่...")
+    crown_raw = col_c.text_area("ตาราง Crown (Paste)", height=160, placeholder="วางตาราง Crown ที่นี่...")
+
+    root_data = parse_clincheck_table(root_raw)
+    crown_data = parse_clincheck_table(crown_raw)
+
+    axp1_res = compute_axp1(root_data["md"], root_data["bl"], extract_upper, extract_lower)
+    ie_map = root_data.get("ie") or crown_data.get("ie") or {}
+    auto_u16, auto_u26 = ie_map.get("16", ""), ie_map.get("26", "")
+    auto_l46, auto_l36 = ie_map.get("46", ""), ie_map.get("36", "")
+    auto_u_avg = compute_ie_average(auto_u16, auto_u26)
+    auto_l_avg = compute_ie_average(auto_l46, auto_l36)
+
+    tab1, tab2, tab4, tab5 = st.tabs([
+        "AXP 1: Root M-D / B-L",
+        "AXP 2: I-E (3 ขั้น + Warning)",
+        "AXP 4: Crown B-L & Rotation",
+        "AXP 5: Fake IPR & Space (แก้ต่อใน PDF ได้)",
+    ])
+
+    # ================= TAB 1: AXP 1 =================
+    with tab1:
+        st.markdown("#### AXP 1: คำนวณอัตโนมัติ 100% (ALARA)")
+        for label, teeth in [("ฟันบน (18 – 28)", UPPER_TEETH), ("ฟันล่าง (48 – 38)", LOWER_TEETH)]:
+            st.markdown(f"**{label}**")
+            df1 = pd.DataFrame({
+                "Root M-D End": [root_data["md"].get(t, "") for t in teeth],
+                "Root M-D XC": [axp1_res["md_xc"].get(t, "") for t in teeth],
+                "Root M-D New": [axp1_res["md_new"].get(t, "") for t in teeth],
+                "Root B-L End": [root_data["bl"].get(t, "") for t in teeth],
+                "B-L XC 1": [axp1_res["bl_xc1"].get(t, "") for t in teeth],
+                "B-L New 1": [axp1_res["bl_new1"].get(t, "") for t in teeth],
+                "B-L XC 2": [axp1_res["bl_xc2"].get(t, "") for t in teeth],
+                "B-L New 2": [axp1_res["bl_new2"].get(t, "") for t in teeth],
+            }, index=teeth).T
+            st.dataframe(df1, use_container_width=True)
+
+    # ================= TAB 2: AXP 2 =================
+    with tab2:
+        st.markdown("#### ตารางสรุป Average for step 1B (ตัดทศนิยม 1 ตำแหน่ง ไม่ปัด)")
+        s1, s2, s3 = st.columns(3)
+        u16_in = s1.text_input("U: 16 =", value=auto_u16)
+        u26_in = s2.text_input("U: 26 =", value=auto_u26)
+        u_avg_in = s3.text_input("U: Average for step 1B", value=auto_u_avg)
+
+        s4, s5, s6 = st.columns(3)
+        l46_in = s4.text_input("L: 46 =", value=auto_l46)
+        l36_in = s5.text_input("L: 36 =", value=auto_l36)
+        l_avg_in = s6.text_input("L: Average for step 1B", value=auto_l_avg)
+
+        ie_summary = {
+            "16": u16_in, "26": u26_in, "u_avg": u_avg_in,
+            "46": l46_in, "36": l36_in, "l_avg": l_avg_in,
+        }
+
+        u_step1 = compute_axp2_arch_step1(UPPER_TEETH, ie_map, ("16", "17"), ("26", "27"), UPPER_INCISORS, u_avg_in)
+        l_step1 = compute_axp2_arch_step1(LOWER_TEETH, ie_map, ("46", "47"), ("36", "37"), LOWER_INCISORS, l_avg_in)
+
+        axp2_results = {}
+        for arch_key, title, teeth, st1, centrals in [
+            ("U", "ฟันบน (18 – 28)", UPPER_TEETH, u_step1, ("11", "21")),
+            ("L", "ฟันล่าง (48 – 38)", LOWER_TEETH, l_step1, ("41", "31")),
+        ]:
+            st.markdown(f"**{title}** — Max Diff: `{st1['max_diff']:.0f}` คลิก | ขนาดช่วง: `{st1['bin_w']:.1f}` คลิก")
+            if st1["canting_alert"]:
+                st.warning(f"📐 ตรวจพบ Canting ({arch_key}): ซี่ 6 ซ้าย-ขวาต่างกัน {st1['canting_diff']:.1f} mm (≥ 1.0 mm)")
+
+            edit_df = pd.DataFrame({
+                t: [ie_map.get(t, ""), st1["xc1"].get(t, ""), "", ""]
+                for t in teeth
+            }, index=["End result", "XC ขั้น 1 (Auto)", "XC ขั้น 2 (กรอกเอง)", "XC ขั้น 3 (กรอกเอง)"])
+            edited = st.data_editor(edit_df, key=f"axp2_ed_{arch_key}", use_container_width=True)
+
+            xc1_dict = {t: str(edited.loc["XC ขั้น 1 (Auto)", t] or "").strip() for t in teeth}
+            xc2_dict = {t: str(edited.loc["XC ขั้น 2 (กรอกเอง)", t] or "").strip() for t in teeth}
+            xc3_dict = {t: str(edited.loc["XC ขั้น 3 (กรอกเอง)", t] or "").strip() for t in teeth}
+            sum_xc, new_mod, warns = compute_axp2_totals_and_warnings(teeth, ie_map, xc1_dict, xc2_dict, xc3_dict, centrals)
+
+            st.dataframe(pd.DataFrame({t: [sum_xc.get(t, ""), new_mod.get(t, "")] for t in teeth}, index=["รวม XC", "New mod"]), use_container_width=True)
+            for w in warns:
+                st.error(w)
+
+            axp2_results[arch_key] = {"xc1": xc1_dict, "xc2": xc2_dict, "xc3": xc3_dict, "sum_xc": sum_xc, "new_mod": new_mod}
+
+    # ================= TAB 4: AXP 4 =================
+    with tab4:
+        st.markdown("#### AXP 4: Crown Rotation (Auto 5–15° | สีแดง > 15° ให้ตัดสินใจ สูงสุด 8 คลิก)")
+        base_rot = compute_axp4_rotation(crown_data["rot"])
+        red_teeth = sorted(base_rot["red_teeth"], key=lambda x: (UPPER_TEETH + LOWER_TEETH).index(x))
+
+        rot_overrides = {}
+        if red_teeth:
+            st.error(f"🔴 พบซี่ที่ Rotation เกิน 15° จำนวน {len(red_teeth)} ซี่ (แสดงเป็น **สีแดง** ใน PDF): " +
+                     ", ".join(f"**{t}** ({crown_data['rot'][t]})" for t in red_teeth))
+            cols = st.columns(min(len(red_teeth), 6))
+            for idx, t in enumerate(red_teeth):
+                with cols[idx % len(cols)]:
+                    rot_overrides[t] = st.text_input(f"🔴 ซี่ {t} ({crown_data['rot'][t]})", value="", placeholder="สูงสุด 8", key=f"rot_ov_{t}")
+
+        axp4_rot_res = compute_axp4_rotation(crown_data["rot"], rot_overrides)
+        for w in axp4_rot_res["warnings"]:
+            st.error(w)
+
+        axp4_bl_results = {}
+        for arch_key, title, teeth in [("U", "ฟันบน (18 – 28)", UPPER_TEETH), ("L", "ฟันล่าง (48 – 38)", LOWER_TEETH)]:
+            st.markdown(f"**{title}**")
+            bl_df = pd.DataFrame({t: [crown_data["bl"].get(t, ""), ""] for t in teeth}, index=["End result B-L", "XC B-L (กรอกเอง)"])
+            bl_edited = st.data_editor(bl_df, key=f"axp4_bl_{arch_key}", use_container_width=True)
+            bl_in = {t: str(bl_edited.loc["XC B-L (กรอกเอง)", t] or "").strip() for t in teeth}
+            bl_xc, bl_new, bl_warns = compute_axp4_bl(teeth, crown_data["bl"], bl_in)
+            axp4_bl_results[arch_key] = (bl_xc, bl_new, bl_warns)
+            for w in bl_warns:
+                st.error(w)
+
+            rot_preview = pd.DataFrame({
+                t: [bl_new.get(t, ""), crown_data["rot"].get(t, ""), axp4_rot_res["xc_rot"].get(t, ""), axp4_rot_res["new_rot"].get(t, "")]
+                for t in teeth
+            }, index=["New mod B-L", "End result Rot", "XC Rot", "New mod Rot"])
+
+            def highlight_red(col):
+                if col.name in axp4_rot_res["red_teeth"]:
+                    return ["", "color: red; font-weight: bold", "color: red; font-weight: bold", "color: red; font-weight: bold"]
+                return ["", "", "", ""]
+
+            st.dataframe(rot_preview.style.apply(highlight_red, axis=0), use_container_width=True)
+
+    # ================= TAB 5: AXP 5 =================
+    with tab5:
+        st.markdown("#### AXP 5: กดปุ่ม `➕` ตรงช่องระหว่างซี่ฟัน (ทุกช่องส่งออกเป็นช่องพิมพ์แก้/เพิ่ม/ลบต่อใน PDF ได้ทันที)")
+        col_ctrl, col_svg = st.columns([1.2, 1.1])
+
+        with col_ctrl:
+            st.markdown("**ฟันบน (Upper Arch Contacts)**")
+            u_ids = [c[0] for c in AXP5_UPPER_CONTACTS]
+            u_row1 = st.columns(7)
+            for i, cid in enumerate(u_ids[:7]):
+                with u_row1[i]:
+                    render_contact_popover(cid)
+            u_row2 = st.columns(6)
+            for i, cid in enumerate(u_ids[7:]):
+                with u_row2[i]:
+                    render_contact_popover(cid)
+
+            st.markdown("**ฟันล่าง (Lower Arch Contacts)**")
+            l_ids = [c[0] for c in AXP5_LOWER_CONTACTS]
+            l_row1 = st.columns(7)
+            for i, cid in enumerate(l_ids[:7]):
+                with l_row1[i]:
+                    render_contact_popover(cid)
+            l_row2 = st.columns(6)
+            for i, cid in enumerate(l_ids[7:]):
+                with l_row2[i]:
+                    render_contact_popover(cid)
+
+            if any(st.session_state.axp5_entries.values()):
+                if st.button("🧹 ล้างข้อมูล AXP 5 ทั้งหมด", use_container_width=True):
+                    st.session_state.axp5_entries = {}
+                    st.rerun()
+
+        with col_svg:
+            st.markdown(render_axp5_svg(st.session_state.axp5_entries), unsafe_allow_html=True)
+
+    # ================= EXPORT PDF =================
+    st.divider()
+    if template_source is None:
+        st.error("กรุณาอัปโหลดไฟล์แม่แบบ `AA010_Xtra_Correction_Chart_Fillable.pdf` ที่แถบด้านซ้ายก่อนสร้างไฟล์")
+    else:
+        meta = {"pt_name": pt_name, "hn": hn, "aligner_set": aligner_set, "date_str": date_str}
+        p1_vals, p2_vals, red_fields = build_all_pdf_fields(
+            meta, root_data, crown_data, axp1_res, ie_summary,
+            axp2_results["U"], axp2_results["L"],
+            axp4_bl_results["U"], axp4_bl_results["L"],
+            axp4_rot_res,
+        )
+        pdf_bytes = fill_pdf_bytes(
+            template_source, p1_vals, p2_vals, red_fields,
+            axp5_entries=st.session_state.axp5_entries,
+        )
+        safe_id = re.sub(r"[^A-Za-z0-9ก-๙_-]+", "_", (hn or pt_name or "Chart")).strip("_")
+        st.download_button(
+            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (AXP 1 + 2 + 4 + 5 แก้ไขต่อใน PDF ได้)",
+            data=pdf_bytes,
+            file_name=f"AA010_Xtra_Correction_{safe_id}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
