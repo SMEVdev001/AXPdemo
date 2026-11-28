@@ -2,4 +2,3 @@ streamlit
 pypdf
 pandas
 reportlab
-```[cite: 5, 36]
