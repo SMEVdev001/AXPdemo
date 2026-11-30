@@ -29,6 +29,11 @@ QUADRANT_PREFIX = {"UR": "1", "UL": "2", "LL": "3", "LR": "4"}
 PRIMARY_LETTER_TO_NUM = {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"}
 FDI_PRIMARY_TO_PERM = {"5": "1", "6": "2", "7": "3", "8": "4"}
 
+# Eruption / Pontic highlight color (Soft Lavender — clearly distinct from Yellow/Blue/Gray on chart)
+ERUPTION_BG_RGB = (0.90, 0.84, 0.99)
+ERUPTION_BG_HEX = "#E6D6FC"
+ERUPTION_TEXT_HEX = "#5B21B6"
+
 # AXP 5 Color Scheme (6 distinct colors) + kind (IPR vs Space for net cancellation preview)
 AXP5_TYPES = {
     "Real IPR":     {"hex": "#000000", "rgb": (0.00, 0.00, 0.00), "kind": "IPR",   "dot": "⚫"},
@@ -40,7 +45,6 @@ AXP5_TYPES = {
 }
 
 # AXP 5 Contact coordinates on Page 2 (PDF pts: 595.2 x 841.8)
-# (contact_id, (tooth_contact_x, tooth_contact_y), (label_x, label_y), align)
 AXP5_UPPER_CONTACTS = [
     ("17-16", (371.0, 653.0), (362.0, 650.0), "right"),
     ("16-15", (374.0, 672.0), (362.0, 669.0), "right"),
@@ -233,7 +237,7 @@ def trunc1(val: Decimal) -> Decimal:
 
 
 # ==========================================
-# 4. AXP 1 CALCULATOR (ROOT M-D & ROOT B-L)
+# 4. AXP 1 CALCULATOR (SKIP ERUPTION TEETH)
 # ==========================================
 def axp1_standard_xc(target_abs: Decimal, trigger: Decimal, limit: Decimal) -> tuple[Decimal, Decimal]:
     if target_abs < trigger:
@@ -250,10 +254,15 @@ def compute_axp1(
     root_bl: dict[str, str],
     extract_upper: bool = False,
     extract_lower: bool = False,
+    eruption_teeth: set[str] | None = None,
 ) -> dict:
+    erup = eruption_teeth or set()
     md_xc, md_new, md_xc_signed = {}, {}, {}
 
     for t, val_str in root_md.items():
+        if t in erup:
+            md_xc_signed[t] = Decimal("0")
+            continue
         v = parse_signed(val_str, "M", "D")
         if v is None:
             continue
@@ -268,6 +277,8 @@ def compute_axp1(
 
     bl_xc1, bl_new1, bl_new1_signed = {}, {}, {}
     for t, val_str in root_bl.items():
+        if t in erup:
+            continue
         v = parse_signed(val_str, "B", "L")
         if v is None:
             continue
@@ -293,11 +304,13 @@ def compute_axp1(
     def apply_step2(extract_flag: bool, molars: tuple[str, str], incisors: set[str]):
         if not extract_flag:
             return
-        m_pos = [md_xc_signed.get(m, Decimal("0")) for m in molars if md_xc_signed.get(m, Decimal("0")) > 0]
+        m_pos = [md_xc_signed.get(m, Decimal("0")) for m in molars if m not in erup and md_xc_signed.get(m, Decimal("0")) > 0]
         if not m_pos:
             return
         xc2_signed = -max(m_pos)
         for inc in incisors:
+            if inc in erup:
+                continue
             if inc not in root_bl and inc not in bl_new1_signed:
                 continue
             base = bl_new1_signed.get(inc, Decimal("0"))
@@ -315,7 +328,7 @@ def compute_axp1(
 
 
 # ==========================================
-# 5. AXP 2 CALCULATOR (I-E STEP 1 + SUM + WARNINGS)
+# 5. AXP 2 CALCULATOR (SKIP ERUPTION TEETH)
 # ==========================================
 def compute_ie_average(val_a: str, val_b: str) -> str:
     a = parse_signed(val_a, "E", "I")
@@ -336,16 +349,18 @@ def compute_axp2_arch_step1(
     left_refs: tuple[str, str],
     incisors: set[str],
     avg_1b_str: str,
+    eruption_teeth: set[str] | None = None,
 ) -> dict:
-    ref_r = right_refs[0] if right_refs[0] in ie_map else (right_refs[1] if right_refs[1] in ie_map else None)
-    ref_l = left_refs[0] if left_refs[0] in ie_map else (left_refs[1] if left_refs[1] in ie_map else None)
+    erup = eruption_teeth or set()
+    ref_r = next((r for r in right_refs if r in ie_map and r not in erup), None)
+    ref_l = next((r for r in left_refs if r in ie_map and r not in erup), None)
     ref_r_val = parse_signed(ie_map[ref_r], "E", "I") if ref_r else Decimal("0")
     ref_l_val = parse_signed(ie_map[ref_l], "E", "I") if ref_l else Decimal("0")
     avg_1b_val = parse_signed(avg_1b_str, "E", "I") or Decimal("0")
 
     diffs_clicks: dict[str, Decimal] = {}
     for t in arch_teeth:
-        if t not in ie_map:
+        if t in erup or t not in ie_map:
             continue
         val = parse_signed(ie_map[t], "E", "I")
         if val is None:
@@ -384,9 +399,13 @@ def compute_axp2_totals_and_warnings(
     xc2: dict[str, str],
     xc3: dict[str, str],
     centrals: tuple[str, str],
+    eruption_teeth: set[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    erup = eruption_teeth or set()
     sum_xc, new_mod, sum_signed, warnings = {}, {}, {}, []
     for t in arch_teeth:
+        if t in erup:
+            continue
         if t not in ie_map and t not in xc1 and t not in xc2 and t not in xc3:
             continue
         end_v = parse_signed(ie_map.get(t, ""), "E", "I") or Decimal("0")
@@ -400,15 +419,18 @@ def compute_axp2_totals_and_warnings(
             sum_xc[t] = format_signed(total, "E", "I")
             new_mod[t] = format_signed(end_v + total, "E", "I")
 
-    present = [t for t in arch_teeth if t in ie_map]
+    present = [t for t in arch_teeth if t in ie_map and t not in erup]
     for i in range(len(present) - 1):
         t1, t2 = present[i], present[i + 1]
+        # Only compare truly adjacent slots on the arch
+        if abs(arch_teeth.index(t1) - arch_teeth.index(t2)) != 1:
+            continue
         diff = abs(sum_signed.get(t1, Decimal("0")) - sum_signed.get(t2, Decimal("0")))
         if diff >= Decimal("0.8"):
             warnings.append(f"⚠️ ซี่ {t1}–{t2}: รวม XC ต่างกัน {diff:.1f} mm (≥ 0.8 mm เสี่ยงใส่ไม่ลง)")
 
     c1, c2 = centrals
-    if c1 in ie_map and c2 in ie_map:
+    if c1 in ie_map and c2 in ie_map and c1 not in erup and c2 not in erup:
         cdiff = abs(sum_signed.get(c1, Decimal("0")) - sum_signed.get(c2, Decimal("0")))
         if cdiff >= Decimal("0.3"):
             warnings.append(f"⚠️ ฟันหน้ากลาง {c1}–{c2}: รวม XC ต่างกัน {cdiff:.1f} mm (≥ 0.3 mm เสี่ยงเห็นเป็น step)")
@@ -417,14 +439,18 @@ def compute_axp2_totals_and_warnings(
 
 
 # ==========================================
-# 6. AXP 4 CALCULATOR (CROWN B-L & ROTATION)
+# 6. AXP 4 CALCULATOR (SKIP ERUPTION TEETH)
 # ==========================================
 def compute_axp4_rotation(
     crown_rot: dict[str, str],
     rot_overrides: dict[str, str] | None = None,
+    eruption_teeth: set[str] | None = None,
 ) -> dict:
+    erup = eruption_teeth or set()
     xc_rot, new_rot, red_teeth, warnings = {}, {}, set(), []
     for t, val_str in crown_rot.items():
+        if t in erup:
+            continue
         v = parse_signed(val_str, "M", "D")
         if v is None:
             continue
@@ -465,9 +491,13 @@ def compute_axp4_bl(
     arch_teeth: list[str],
     crown_bl: dict[str, str],
     bl_xc_input: dict[str, str],
+    eruption_teeth: set[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    erup = eruption_teeth or set()
     xc_out, new_out, xc_signed, warnings = {}, {}, {}, []
     for t in arch_teeth:
+        if t in erup:
+            continue
         end_v = parse_signed(crown_bl.get(t, ""), "B", "L")
         xc_v = parse_signed(bl_xc_input.get(t, ""), "B", "L")
         if xc_v is not None and xc_v != 0:
@@ -475,9 +505,11 @@ def compute_axp4_bl(
             xc_out[t] = format_signed(xc_v, "B", "L")
             new_out[t] = format_signed((end_v or Decimal("0")) + xc_v, "B", "L")
 
-    present = [t for t in arch_teeth if t in crown_bl]
+    present = [t for t in arch_teeth if t in crown_bl and t not in erup]
     for i in range(len(present) - 1):
         t1, t2 = present[i], present[i + 1]
+        if abs(arch_teeth.index(t1) - arch_teeth.index(t2)) != 1:
+            continue
         diff = abs(xc_signed.get(t1, Decimal("0")) - xc_signed.get(t2, Decimal("0")))
         if diff >= Decimal("0.8"):
             warnings.append(f"⚠️ Crown B-L ซี่ {t1}–{t2}: XC ต่างกัน {diff:.1f} mm (≥ 0.8 mm)")
@@ -486,32 +518,73 @@ def compute_axp4_bl(
 
 
 # ==========================================
-# 7. AXP 5 EDITABLE PDF FIELDS & SVG PREVIEW
+# 7. AXP 5 & ERUPTION VISUAL OVERLAYS / PDF FIELDS
 # ==========================================
-def build_axp5_legend_overlay_pdf(page_w: float = 595.2, page_h: float = 841.8) -> bytes:
-    """Compact color key legend placed in clean whitespace between AXP 3 and AXP 5."""
+def build_page_overlay_pdf(
+    page_idx: int,
+    eruption_rects: list[list[float]],
+    eruption_teeth_sorted: list[str],
+    include_axp5_legend: bool = False,
+    page_w: float = 595.2,
+    page_h: float = 841.8,
+) -> bytes | None:
+    """
+    Create a transparent vector overlay for Page 1 or Page 2:
+      - Translucent soft-lavender tint over Eruption/Pontic tooth columns (visible even in static viewers/print)
+      - Compact Eruption legend badge at bottom-right footer
+      - Compact AXP 5 Color Key legend on Page 2
+    """
+    if not eruption_rects and not include_axp5_legend:
+        return None
+
     buf = io.BytesIO()
     c = rl_canvas.Canvas(buf, pagesize=(page_w, page_h))
-    c.setFont("Helvetica-Bold", 5.8)
-    lx_leg, ly_leg = 216.0, 560.0
-    c.setFillColor(Color(0.35, 0.35, 0.35))
-    c.drawString(lx_leg, ly_leg + 8, "AXP 5 Color Key:")
-    for idx, (tname, meta) in enumerate(AXP5_TYPES.items()):
-        r, g, b = meta["rgb"]
+
+    # 1. Translucent lavender tint for Eruption/Pontic cells
+    if eruption_rects:
+        r, g, b = ERUPTION_BG_RGB
+        c.saveState()
+        c.setFillColor(Color(r, g, b, alpha=0.55))
+        c.setStrokeColor(Color(0.58, 0.42, 0.88, alpha=0.65))
+        c.setLineWidth(0.4)
+        for x0, y0, x1, y1 in eruption_rects:
+            c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=1)
+        c.restoreState()
+
+        # Footer badge on bottom-right so reviewer immediately knows what lavender means
+        badge_txt = f"Eruption / Pontic (No XC): {', '.join(eruption_teeth_sorted)}"
+        c.saveState()
+        c.setFont("Helvetica-Bold", 7.0)
+        # Small lavender swatch box + text aligned right at y=15 (same line as AA. 010 footer)
+        tw = c.stringWidth(badge_txt, "Helvetica-Bold", 7.0)
+        rx = 559.0
+        swatch_x = rx - tw - 11.0
         c.setFillColor(Color(r, g, b))
-        c.drawString(lx_leg, ly_leg - idx * 7.8, f"■ {tname}")
+        c.setStrokeColor(Color(0.45, 0.25, 0.78))
+        c.setLineWidth(0.5)
+        c.rect(swatch_x, 14.2, 7.5, 6.5, stroke=1, fill=1)
+        c.setFillColor(Color(0.36, 0.13, 0.71))
+        c.drawRightString(rx, 15.0, badge_txt)
+        c.restoreState()
+
+    # 2. AXP 5 Color Key legend on Page 2
+    if include_axp5_legend:
+        c.setFont("Helvetica-Bold", 5.8)
+        lx_leg, ly_leg = 216.0, 560.0
+        c.setFillColor(Color(0.35, 0.35, 0.35))
+        c.drawString(lx_leg, ly_leg + 8, "AXP 5 Color Key:")
+        for idx, (tname, meta) in enumerate(AXP5_TYPES.items()):
+            r, g, b = meta["rgb"]
+            c.setFillColor(Color(r, g, b))
+            c.drawString(lx_leg, ly_leg - idx * 7.8, f"■ {tname}")
+
     c.save()
     buf.seek(0)
     return buf.getvalue()
 
 
 def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, list[dict]]):
-    """
-    Create interactive, editable AcroForm Text Fields (/Tx) for ALL 26 contacts in AXP 5 on Page 2:
-      - Active contacts: 1 color-coded single-line editable field per entry + 1 blank extra field to add more
-      - Empty contacts: 1 transparent multiline editable field so the instructor can click & add anywhere
-    Editing numbers, adding new lines, or clearing/deleting lines works directly inside the PDF!
-    """
+    """Create interactive editable AcroForm Text Fields (/Tx) for all 26 AXP 5 contacts on Page 2."""
     page = writer.pages[1]
     if "/Annots" not in page:
         page[NameObject("/Annots")] = ArrayObject()
@@ -560,7 +633,6 @@ def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, li
         else:
             x0, x1, q = lx - box_w / 2.0, lx + box_w / 2.0, 1
 
-        # Clamp within page margins [210 .. 590]
         if x1 > 590.0:
             x0 -= (x1 - 590.0)
             x1 = 590.0
@@ -569,7 +641,6 @@ def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, li
             x0 = 210.0
 
         if items:
-            # Create one color-coded editable line per entry + 1 blank line for adding
             n = len(items)
             if cid == "11-21":
                 top_y = ly + n * line_h
@@ -586,12 +657,10 @@ def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, li
                 y0 = y1 - line_h
                 _add_tx(f"axp5_{cid}_L{i+1}", [x0, y0, x1, y1], lbl, meta["rgb"], q, multiline=False)
 
-            # Extra blank editable line so instructor can add a line right next to existing ones
             y1_ex = top_y - n * line_h
             y0_ex = y1_ex - line_h
             _add_tx(f"axp5_{cid}_add", [x0, y0_ex, x1, y1_ex], "", (0.0, 0.0, 0.0), q, multiline=False)
         else:
-            # Empty contact -> transparent multiline editable box so instructor can click & type directly
             h_empty = 15.0
             if cid == "11-21":
                 y0, y1 = ly - 2.0, ly + h_empty - 2.0
@@ -603,7 +672,6 @@ def add_editable_axp5_fields(writer: pypdf.PdfWriter, axp5_entries: dict[str, li
 
 
 def render_axp5_svg(axp5_entries: dict[str, list[dict]]) -> str:
-    """Render a live SVG arch preview of AXP 5 entries with full labels."""
     def sx(x_pdf):
         return (x_pdf - 210.0) * 1.55
 
@@ -669,7 +737,9 @@ def build_all_pdf_fields(
     axp4_bl_u: tuple,
     axp4_bl_l: tuple,
     axp4_rot_res: dict,
+    eruption_teeth: set[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    erup = eruption_teeth or set()
     p1, p2, red_fields = {}, {}, set()
 
     for prefix, target in [("p1", p1), ("p2", p2)]:
@@ -683,21 +753,23 @@ def build_all_pdf_fields(
         for t in teeth:
             if t in root_md:
                 p1[f"axp1_rootMD_{arch}_end_result_{t}"] = root_md[t]
-            if t in axp1_res["md_xc"]:
-                p1[f"axp1_rootMD_{arch}_xc_{t}"] = axp1_res["md_xc"][t]
-            if t in axp1_res["md_new"]:
-                p1[f"axp1_rootMD_{arch}_new_mod_{t}"] = axp1_res["md_new"][t]
+            if t not in erup:
+                if t in axp1_res["md_xc"]:
+                    p1[f"axp1_rootMD_{arch}_xc_{t}"] = axp1_res["md_xc"][t]
+                if t in axp1_res["md_new"]:
+                    p1[f"axp1_rootMD_{arch}_new_mod_{t}"] = axp1_res["md_new"][t]
 
             if t in root_bl:
                 p1[f"axp1_rootBL_{arch}_end_result_{t}"] = root_bl[t]
-            if t in axp1_res["bl_xc1"]:
-                p1[f"axp1_rootBL_{arch}_xc1_{t}"] = axp1_res["bl_xc1"][t]
-            if t in axp1_res["bl_new1"]:
-                p1[f"axp1_rootBL_{arch}_new_mod1_{t}"] = axp1_res["bl_new1"][t]
-            if t in axp1_res["bl_xc2"]:
-                p1[f"axp1_rootBL_{arch}_xc2_{t}"] = axp1_res["bl_xc2"][t]
-            if t in axp1_res["bl_new2"]:
-                p1[f"axp1_rootBL_{arch}_new_mod2_{t}"] = axp1_res["bl_new2"][t]
+            if t not in erup:
+                if t in axp1_res["bl_xc1"]:
+                    p1[f"axp1_rootBL_{arch}_xc1_{t}"] = axp1_res["bl_xc1"][t]
+                if t in axp1_res["bl_new1"]:
+                    p1[f"axp1_rootBL_{arch}_new_mod1_{t}"] = axp1_res["bl_new1"][t]
+                if t in axp1_res["bl_xc2"]:
+                    p1[f"axp1_rootBL_{arch}_xc2_{t}"] = axp1_res["bl_xc2"][t]
+                if t in axp1_res["bl_new2"]:
+                    p1[f"axp1_rootBL_{arch}_new_mod2_{t}"] = axp1_res["bl_new2"][t]
 
     p1["axp2_sum_U_16"] = ie_summary.get("16", "")
     p1["axp2_sum_U_26"] = ie_summary.get("26", "")
@@ -711,38 +783,41 @@ def build_all_pdf_fields(
         for t in teeth:
             if t in ie_map:
                 p1[f"axp2_IE_{arch}_end_result_{t}"] = ie_map[t]
-            if t in res["xc1"]:
-                p1[f"axp2_IE_{arch}_xc1_{t}"] = res["xc1"][t]
-            if t in res["xc2"] and res["xc2"][t]:
-                p1[f"axp2_IE_{arch}_xc2_{t}"] = res["xc2"][t]
-            if t in res["xc3"] and res["xc3"][t]:
-                p1[f"axp2_IE_{arch}_xc3_{t}"] = res["xc3"][t]
-            if t in res["sum_xc"]:
-                p1[f"axp2_IE_{arch}_sum_xc_{t}"] = res["sum_xc"][t]
-            if t in res["new_mod"]:
-                p1[f"axp2_IE_{arch}_new_mod_{t}"] = res["new_mod"][t]
+            if t not in erup:
+                if t in res["xc1"]:
+                    p1[f"axp2_IE_{arch}_xc1_{t}"] = res["xc1"][t]
+                if t in res["xc2"] and res["xc2"][t]:
+                    p1[f"axp2_IE_{arch}_xc2_{t}"] = res["xc2"][t]
+                if t in res["xc3"] and res["xc3"][t]:
+                    p1[f"axp2_IE_{arch}_xc3_{t}"] = res["xc3"][t]
+                if t in res["sum_xc"]:
+                    p1[f"axp2_IE_{arch}_sum_xc_{t}"] = res["sum_xc"][t]
+                if t in res["new_mod"]:
+                    p1[f"axp2_IE_{arch}_new_mod_{t}"] = res["new_mod"][t]
 
     crown_bl, crown_rot = crown_data.get("bl", {}), crown_data.get("rot", {})
     for arch, teeth, (bl_xc, bl_new, _) in [("U", UPPER_TEETH, axp4_bl_u), ("L", LOWER_TEETH, axp4_bl_l)]:
         for t in teeth:
             if t in crown_bl:
                 p2[f"axp4_crown_{arch}_end_BL_{t}"] = crown_bl[t]
-            if t in bl_xc:
-                p2[f"axp4_crown_{arch}_xc_BL_{t}"] = bl_xc[t]
-            if t in bl_new:
-                p2[f"axp4_crown_{arch}_new_mod_BL_{t}"] = bl_new[t]
+            if t not in erup:
+                if t in bl_xc:
+                    p2[f"axp4_crown_{arch}_xc_BL_{t}"] = bl_xc[t]
+                if t in bl_new:
+                    p2[f"axp4_crown_{arch}_new_mod_BL_{t}"] = bl_new[t]
 
             if t in crown_rot:
                 fname_end = f"axp4_crown_{arch}_end_Rot_{t}"
                 fname_xc = f"axp4_crown_{arch}_xc_Rot_{t}"
                 fname_new = f"axp4_crown_{arch}_new_mod_Rot_{t}"
                 p2[fname_end] = crown_rot[t]
-                if t in axp4_rot_res["xc_rot"]:
-                    p2[fname_xc] = axp4_rot_res["xc_rot"][t]
-                if t in axp4_rot_res["new_rot"]:
-                    p2[fname_new] = axp4_rot_res["new_rot"][t]
-                if t in axp4_rot_res["red_teeth"]:
-                    red_fields.update([fname_end, fname_xc, fname_new])
+                if t not in erup:
+                    if t in axp4_rot_res["xc_rot"]:
+                        p2[fname_xc] = axp4_rot_res["xc_rot"][t]
+                    if t in axp4_rot_res["new_rot"]:
+                        p2[fname_new] = axp4_rot_res["new_rot"][t]
+                    if t in axp4_rot_res["red_teeth"]:
+                        red_fields.update([fname_end, fname_xc, fname_new])
 
     return p1, p2, red_fields
 
@@ -753,11 +828,13 @@ def fill_pdf_bytes(
     p2_values: dict[str, str],
     red_fields: set[str] | None = None,
     axp5_entries: dict[str, list[dict]] | None = None,
+    eruption_teeth: set[str] | None = None,
 ) -> bytes:
     """
     Populate fillable PDF:
       - Auto-fit AXP 4 font size to 7pt so rotation directions (M/D) never clip
       - Color >15 deg rotation fields RED
+      - Highlight Eruption / Pontic tooth columns in soft lavender (both /MK /BG + vector overlay + footer badge)
       - Add editable color-coded AcroForm fields for ALL 26 AXP 5 contacts
     """
     writer = pypdf.PdfWriter(clone_from=template_source)
@@ -765,13 +842,21 @@ def fill_pdf_bytes(
     writer.update_page_form_field_values(writer.pages[1], p2_values)
 
     red_set = red_fields or set()
-    for page in writer.pages:
+    erup_set = eruption_teeth or set()
+    erup_sorted = sorted(erup_set, key=lambda x: (UPPER_TEETH + LOWER_TEETH).index(x)) if erup_set else []
+    erup_rects_by_page: dict[int, list[list[float]]] = {0: [], 1: []}
+
+    tooth_field_re = re.compile(r"^(?:axp1_|axp2_IE_|axp4_crown_).*_([1-4][1-8])$")
+
+    for pidx, page in enumerate(writer.pages):
         annots = page.get("/Annots") or []
         if isinstance(annots, pypdf.generic.IndirectObject):
             annots = annots.get_object()
         for ref in annots:
             annot = ref.get_object()
             name = str(annot.get("/T", ""))
+
+            # Font sizing & red color for AXP 4
             if name.startswith("axp4_crown_"):
                 if name in red_set:
                     annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 1 0 0 rg")
@@ -780,9 +865,31 @@ def fill_pdf_bytes(
             elif name in red_set:
                 annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 1 0 0 rg")
 
-    # Add compact Color Key legend + editable AcroForm text fields for all 26 AXP 5 contacts
-    legend_reader = pypdf.PdfReader(io.BytesIO(build_axp5_legend_overlay_pdf()))
-    writer.pages[1].merge_page(legend_reader.pages[0])
+            # Soft lavender background for Eruption / Pontic tooth columns
+            if erup_set:
+                m = tooth_field_re.match(name)
+                if m and m.group(1) in erup_set:
+                    rect = [float(v) for v in annot["/Rect"]]
+                    erup_rects_by_page[pidx].append(rect)
+                    mk = annot.get("/MK")
+                    if isinstance(mk, pypdf.generic.IndirectObject):
+                        mk = mk.get_object()
+                    if not isinstance(mk, DictionaryObject):
+                        mk = DictionaryObject()
+                    r, g, b = ERUPTION_BG_RGB
+                    mk[NameObject("/BG")] = ArrayObject([FloatObject(r), FloatObject(g), FloatObject(b)])
+                    annot[NameObject("/MK")] = mk
+
+    # Merge vector overlays (Eruption column tint + footer badge on P1 & P2; AXP 5 legend on P2)
+    p1_ov = build_page_overlay_pdf(0, erup_rects_by_page[0], erup_sorted, include_axp5_legend=False)
+    if p1_ov:
+        writer.pages[0].merge_page(pypdf.PdfReader(io.BytesIO(p1_ov)).pages[0])
+
+    p2_ov = build_page_overlay_pdf(1, erup_rects_by_page[1], erup_sorted, include_axp5_legend=True)
+    if p2_ov:
+        writer.pages[1].merge_page(pypdf.PdfReader(io.BytesIO(p2_ov)).pages[0])
+
+    # Add editable AcroForm fields for all 26 AXP 5 contacts
     add_editable_axp5_fields(writer, axp5_entries or {})
 
     writer.set_need_appearances_writer()
@@ -840,9 +947,25 @@ def render_contact_popover(cid: str):
             st.rerun()
 
 
+def style_eruption_cols(df: pd.DataFrame, eruption_teeth: set[str], red_rot_teeth: set[str] | None = None):
+    red_rot = red_rot_teeth or set()
+
+    def _style_col(col):
+        if col.name in eruption_teeth:
+            return [f"background-color: {ERUPTION_BG_HEX}; color: {ERUPTION_TEXT_HEX};" for _ in col]
+        if red_rot and col.name in red_rot:
+            return [
+                "color: red; font-weight: bold" if idx in ("End result Rot", "XC Rot", "New mod Rot") else ""
+                for idx in col.index
+            ]
+        return ["" for _ in col]
+
+    return df.style.apply(_style_col, axis=0)
+
+
 def main():
     st.set_page_config(
-        page_title="AA010 Xtra Correction Chart — Full AXP App (v6)",
+        page_title="AA010 Xtra Correction Chart — Full AXP App (v7)",
         page_icon="🦷",
         layout="wide",
     )
@@ -850,8 +973,8 @@ def main():
     if "axp5_entries" not in st.session_state:
         st.session_state.axp5_entries = {}
 
-    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v6)")
-    st.caption("AXP 1 + AXP 2 + AXP 4 (ทิศ M/D ครบไม่ตัดขอบ) + AXP 5 (คลิกแก้/เพิ่ม/ลบได้โดยตรงในไฟล์ PDF)")
+    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v7)")
+    st.caption("รองรับการระบุซี่ Eruption / กระเปาะกลวง (งด XC ทุกขั้นตอน + ไฮไลต์สีม่วงอ่อนใน PDF) • AXP 1 + 2 + 4 + 5")
 
     default_template = "AA010_Xtra_Correction_Chart_Fillable.pdf"
     with st.sidebar:
@@ -873,6 +996,14 @@ def main():
         extract_lower = st.checkbox("เคสถอนฟันล่าง (เติม Root L ฟันหน้าล่าง)", value=False)
 
         st.divider()
+        st.subheader("🟣 ซี่ Eruption / กระเปาะกลวง")
+        st.markdown(
+            f'<span style="background:{ERUPTION_BG_HEX}; color:{ERUPTION_TEXT_HEX}; padding:2px 6px; border-radius:4px; font-weight:700;">'
+            f'■ พื้นหลังสีม่วงอ่อน = งด XC ทุกขั้นตอน</span>',
+            unsafe_allow_html=True,
+        )
+
+        st.divider()
         st.subheader("🎨 โค้ดสี AXP 5")
         for tname, meta in AXP5_TYPES.items():
             st.markdown(
@@ -888,8 +1019,33 @@ def main():
     aligner_set = c3.text_input("Aligner set no.", placeholder="เช่น 1")
     date_str = c4.text_input("Date", value=date.today().strftime("%d/%m/%Y"))
 
-    # 2. Clipboard Paste
-    st.subheader("2. วางข้อมูลจาก ClinCheck Clipboard")
+    # 2. Eruption / Pontic Selector (Upper & Lower Arch)
+    st.subheader("2. ระบุซี่ฟันที่เป็น Eruption / กระเปาะกลวง (ไม่ทำ XC ทุกขั้นตอน)")
+    st.caption("ติ๊กเลือกซี่ที่ยังเป็นกระเปาะไกด์รอฟันขึ้น — ระบบจะงดคำนวณ XC ทุก AXP และไฮไลต์พื้นหลังสีม่วงอ่อนแยกให้ชัดเจนทั้งในแอปและใน PDF")
+
+    eruption_teeth: set[str] = set()
+    st.markdown("**ฟันบน (Upper Arch):**")
+    u_cols = st.columns(16)
+    for i, t in enumerate(UPPER_TEETH):
+        if u_cols[i].checkbox(t, key=f"erup_{t}"):
+            eruption_teeth.add(t)
+
+    st.markdown("**ฟันล่าง (Lower Arch):**")
+    l_cols = st.columns(16)
+    for i, t in enumerate(LOWER_TEETH):
+        if l_cols[i].checkbox(t, key=f"erup_{t}"):
+            eruption_teeth.add(t)
+
+    if eruption_teeth:
+        erup_list = sorted(eruption_teeth, key=lambda x: (UPPER_TEETH + LOWER_TEETH).index(x))
+        st.markdown(
+            f'<div style="background:{ERUPTION_BG_HEX}; color:{ERUPTION_TEXT_HEX}; padding:8px 12px; border-radius:8px; font-weight:600;">'
+            f'🟣 ซี่ Eruption / กระเปาะกลวงที่เลือก ({len(erup_list)} ซี่ — งด XC ทุกขั้นตอน): {", ".join(erup_list)}</div>',
+            unsafe_allow_html=True,
+        )
+
+    # 3. Clipboard Paste
+    st.subheader("3. วางข้อมูลจาก ClinCheck Clipboard")
     col_r, col_c = st.columns(2)
     root_raw = col_r.text_area("ตาราง Root (Paste)", height=160, placeholder="วางตาราง Root ที่นี่...")
     crown_raw = col_c.text_area("ตาราง Crown (Paste)", height=160, placeholder="วางตาราง Crown ที่นี่...")
@@ -897,7 +1053,7 @@ def main():
     root_data = parse_clincheck_table(root_raw)
     crown_data = parse_clincheck_table(crown_raw)
 
-    axp1_res = compute_axp1(root_data["md"], root_data["bl"], extract_upper, extract_lower)
+    axp1_res = compute_axp1(root_data["md"], root_data["bl"], extract_upper, extract_lower, eruption_teeth)
     ie_map = root_data.get("ie") or crown_data.get("ie") or {}
     auto_u16, auto_u26 = ie_map.get("16", ""), ie_map.get("26", "")
     auto_l46, auto_l36 = ie_map.get("46", ""), ie_map.get("36", "")
@@ -913,7 +1069,7 @@ def main():
 
     # ================= TAB 1: AXP 1 =================
     with tab1:
-        st.markdown("#### AXP 1: คำนวณอัตโนมัติ 100% (ALARA)")
+        st.markdown("#### AXP 1: คำนวณอัตโนมัติ 100% (ALARA — ข้ามซี่ Eruption อัตโนมัติ)")
         for label, teeth in [("ฟันบน (18 – 28)", UPPER_TEETH), ("ฟันล่าง (48 – 38)", LOWER_TEETH)]:
             st.markdown(f"**{label}**")
             df1 = pd.DataFrame({
@@ -926,7 +1082,7 @@ def main():
                 "B-L XC 2": [axp1_res["bl_xc2"].get(t, "") for t in teeth],
                 "B-L New 2": [axp1_res["bl_new2"].get(t, "") for t in teeth],
             }, index=teeth).T
-            st.dataframe(df1, use_container_width=True)
+            st.dataframe(style_eruption_cols(df1, eruption_teeth), use_container_width=True)
 
     # ================= TAB 2: AXP 2 =================
     with tab2:
@@ -946,8 +1102,8 @@ def main():
             "46": l46_in, "36": l36_in, "l_avg": l_avg_in,
         }
 
-        u_step1 = compute_axp2_arch_step1(UPPER_TEETH, ie_map, ("16", "17"), ("26", "27"), UPPER_INCISORS, u_avg_in)
-        l_step1 = compute_axp2_arch_step1(LOWER_TEETH, ie_map, ("46", "47"), ("36", "37"), LOWER_INCISORS, l_avg_in)
+        u_step1 = compute_axp2_arch_step1(UPPER_TEETH, ie_map, ("16", "17"), ("26", "27"), UPPER_INCISORS, u_avg_in, eruption_teeth)
+        l_step1 = compute_axp2_arch_step1(LOWER_TEETH, ie_map, ("46", "47"), ("36", "37"), LOWER_INCISORS, l_avg_in, eruption_teeth)
 
         axp2_results = {}
         for arch_key, title, teeth, st1, centrals in [
@@ -964,12 +1120,13 @@ def main():
             }, index=["End result", "XC ขั้น 1 (Auto)", "XC ขั้น 2 (กรอกเอง)", "XC ขั้น 3 (กรอกเอง)"])
             edited = st.data_editor(edit_df, key=f"axp2_ed_{arch_key}", use_container_width=True)
 
-            xc1_dict = {t: str(edited.loc["XC ขั้น 1 (Auto)", t] or "").strip() for t in teeth}
-            xc2_dict = {t: str(edited.loc["XC ขั้น 2 (กรอกเอง)", t] or "").strip() for t in teeth}
-            xc3_dict = {t: str(edited.loc["XC ขั้น 3 (กรอกเอง)", t] or "").strip() for t in teeth}
-            sum_xc, new_mod, warns = compute_axp2_totals_and_warnings(teeth, ie_map, xc1_dict, xc2_dict, xc3_dict, centrals)
+            xc1_dict = {t: ("" if t in eruption_teeth else str(edited.loc["XC ขั้น 1 (Auto)", t] or "").strip()) for t in teeth}
+            xc2_dict = {t: ("" if t in eruption_teeth else str(edited.loc["XC ขั้น 2 (กรอกเอง)", t] or "").strip()) for t in teeth}
+            xc3_dict = {t: ("" if t in eruption_teeth else str(edited.loc["XC ขั้น 3 (กรอกเอง)", t] or "").strip()) for t in teeth}
+            sum_xc, new_mod, warns = compute_axp2_totals_and_warnings(teeth, ie_map, xc1_dict, xc2_dict, xc3_dict, centrals, eruption_teeth)
 
-            st.dataframe(pd.DataFrame({t: [sum_xc.get(t, ""), new_mod.get(t, "")] for t in teeth}, index=["รวม XC", "New mod"]), use_container_width=True)
+            res_df = pd.DataFrame({t: [sum_xc.get(t, ""), new_mod.get(t, "")] for t in teeth}, index=["รวม XC", "New mod"])
+            st.dataframe(style_eruption_cols(res_df, eruption_teeth), use_container_width=True)
             for w in warns:
                 st.error(w)
 
@@ -977,8 +1134,8 @@ def main():
 
     # ================= TAB 4: AXP 4 =================
     with tab4:
-        st.markdown("#### AXP 4: Crown Rotation (Auto 5–15° | สีแดง > 15° ให้ตัดสินใจ สูงสุด 8 คลิก)")
-        base_rot = compute_axp4_rotation(crown_data["rot"])
+        st.markdown("#### AXP 4: Crown Rotation (Auto 5–15° | สีแดง > 15° | ข้ามซี่ Eruption อัตโนมัติ)")
+        base_rot = compute_axp4_rotation(crown_data["rot"], eruption_teeth=eruption_teeth)
         red_teeth = sorted(base_rot["red_teeth"], key=lambda x: (UPPER_TEETH + LOWER_TEETH).index(x))
 
         rot_overrides = {}
@@ -990,7 +1147,7 @@ def main():
                 with cols[idx % len(cols)]:
                     rot_overrides[t] = st.text_input(f"🔴 ซี่ {t} ({crown_data['rot'][t]})", value="", placeholder="สูงสุด 8", key=f"rot_ov_{t}")
 
-        axp4_rot_res = compute_axp4_rotation(crown_data["rot"], rot_overrides)
+        axp4_rot_res = compute_axp4_rotation(crown_data["rot"], rot_overrides, eruption_teeth=eruption_teeth)
         for w in axp4_rot_res["warnings"]:
             st.error(w)
 
@@ -999,8 +1156,8 @@ def main():
             st.markdown(f"**{title}**")
             bl_df = pd.DataFrame({t: [crown_data["bl"].get(t, ""), ""] for t in teeth}, index=["End result B-L", "XC B-L (กรอกเอง)"])
             bl_edited = st.data_editor(bl_df, key=f"axp4_bl_{arch_key}", use_container_width=True)
-            bl_in = {t: str(bl_edited.loc["XC B-L (กรอกเอง)", t] or "").strip() for t in teeth}
-            bl_xc, bl_new, bl_warns = compute_axp4_bl(teeth, crown_data["bl"], bl_in)
+            bl_in = {t: ("" if t in eruption_teeth else str(bl_edited.loc["XC B-L (กรอกเอง)", t] or "").strip()) for t in teeth}
+            bl_xc, bl_new, bl_warns = compute_axp4_bl(teeth, crown_data["bl"], bl_in, eruption_teeth)
             axp4_bl_results[arch_key] = (bl_xc, bl_new, bl_warns)
             for w in bl_warns:
                 st.error(w)
@@ -1010,12 +1167,7 @@ def main():
                 for t in teeth
             }, index=["New mod B-L", "End result Rot", "XC Rot", "New mod Rot"])
 
-            def highlight_red(col):
-                if col.name in axp4_rot_res["red_teeth"]:
-                    return ["", "color: red; font-weight: bold", "color: red; font-weight: bold", "color: red; font-weight: bold"]
-                return ["", "", "", ""]
-
-            st.dataframe(rot_preview.style.apply(highlight_red, axis=0), use_container_width=True)
+            st.dataframe(style_eruption_cols(rot_preview, eruption_teeth, axp4_rot_res["red_teeth"]), use_container_width=True)
 
     # ================= TAB 5: AXP 5 =================
     with tab5:
@@ -1064,14 +1216,16 @@ def main():
             axp2_results["U"], axp2_results["L"],
             axp4_bl_results["U"], axp4_bl_results["L"],
             axp4_rot_res,
+            eruption_teeth=eruption_teeth,
         )
         pdf_bytes = fill_pdf_bytes(
             template_source, p1_vals, p2_vals, red_fields,
             axp5_entries=st.session_state.axp5_entries,
+            eruption_teeth=eruption_teeth,
         )
         safe_id = re.sub(r"[^A-Za-z0-9ก-๙_-]+", "_", (hn or pt_name or "Chart")).strip("_")
         st.download_button(
-            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (AXP 1 + 2 + 4 + 5 แก้ไขต่อใน PDF ได้)",
+            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v7 — รองรับซี่ Eruption)",
             data=pdf_bytes,
             file_name=f"AA010_Xtra_Correction_{safe_id}.pdf",
             mime="application/pdf",
