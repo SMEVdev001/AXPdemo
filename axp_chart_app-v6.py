@@ -34,6 +34,28 @@ ERUPTION_BG_RGB = (0.90, 0.84, 0.99)
 ERUPTION_BG_HEX = "#E6D6FC"
 ERUPTION_TEXT_HEX = "#5B21B6"
 
+# AXP 2 Arch Highlight Colors (Upper = Red, Lower = Blue)
+AXP2_ARCH_COLORS = {
+    "U": {
+        "hex": "#D90000",
+        "bg_hex": "#FEF2F2",
+        "hdr_hex": "#FEE2E2",
+        "rgb": (0.85, 0.00, 0.00),
+        "hdr_rgb": (0.99, 0.89, 0.89),
+        "label": "ฟันบน (18 – 28)",
+        "pdf_title": "Upper (U)",
+    },
+    "L": {
+        "hex": "#0044CC",
+        "bg_hex": "#EFF6FF",
+        "hdr_hex": "#DBEAFE",
+        "rgb": (0.00, 0.27, 0.80),
+        "hdr_rgb": (0.86, 0.92, 1.00),
+        "label": "ฟันล่าง (48 – 38)",
+        "pdf_title": "Lower (L)",
+    },
+}
+
 # AXP 5 Color Scheme (6 distinct colors) + kind (IPR vs Space for net cancellation preview)
 AXP5_TYPES = {
     "Real IPR":     {"hex": "#000000", "rgb": (0.00, 0.00, 0.00), "kind": "IPR",   "dot": "⚫"},
@@ -154,6 +176,14 @@ ROW_PATTERNS = {
 }
 
 
+def _row_has_nonzero(values: list[str]) -> bool:
+    for v in values:
+        s = v.strip()
+        if s and s not in ("-", "0", "0.0", "0.00"):
+            return True
+    return False
+
+
 def parse_clincheck_table(raw_text: str) -> dict[str, dict[str, str]]:
     result = {k: {} for k in ROW_PATTERNS}
     if not raw_text or not raw_text.strip():
@@ -181,6 +211,12 @@ def parse_clincheck_table(raw_text: str) -> dict[str, dict[str, str]]:
         values = parts[1:]
         for key, pattern in ROW_PATTERNS.items():
             if pattern.search(label):
+                # Do not overwrite existing non-zero data with a duplicate all-zero row
+                if result[key] and _row_has_nonzero(list(result[key].values())) and not _row_has_nonzero(values):
+                    break
+                # If we already have non-zero data for this metric, keep the first non-zero row
+                if result[key] and _row_has_nonzero(list(result[key].values())):
+                    break
                 for fdi, val in zip(tooth_cols, values):
                     if fdi and val and val != "-":
                         result[key][fdi] = val
@@ -230,6 +266,14 @@ def format_deg(val: Decimal | None, pos_dir: str = "M", neg_dir: str = "D", show
     a = abs(val).quantize(Decimal("0.1"), rounding=ROUND_DOWN)
     mag = str(int(a)) if a == int(a) else f"{a:.1f}"
     return f"{mag} {pos_dir}" if val > 0 else f"{mag} {neg_dir}"
+
+
+def format_clean_num(val: Decimal) -> str:
+    """Format Decimal cleanly without trailing .0 (e.g. 5.0 -> '5', 10.5 -> '10.5')."""
+    v = val.quantize(Decimal("0.1"), rounding=ROUND_DOWN)
+    if v == int(v):
+        return str(int(v))
+    return f"{v:.1f}"
 
 
 def trunc1(val: Decimal) -> Decimal:
@@ -328,7 +372,7 @@ def compute_axp1(
 
 
 # ==========================================
-# 5. AXP 2 CALCULATOR (SKIP ERUPTION TEETH)
+# 5. AXP 2 CALCULATOR (SKIP ERUPTION TEETH + DYNAMIC BIN RANGES)
 # ==========================================
 def compute_ie_average(val_a: str, val_b: str) -> str:
     a = parse_signed(val_a, "E", "I")
@@ -340,6 +384,27 @@ def compute_ie_average(val_a: str, val_b: str) -> str:
     if b is not None:
         return format_signed(b, "E", "I", trunc1=True, show_zero=True)
     return ""
+
+
+def build_axp2_bin_ranges(max_diff: Decimal) -> tuple[Decimal, list[tuple[str, int]]]:
+    """
+    Build the 5 Diff-to-Click ranges for AXP 2 Step 1:
+      - max_diff <= 20 -> eff_max = 20, bin_w = 3  (5-7.9:1, 8-10.9:2, ..., 17-20:5)
+      - max_diff > 20  -> eff_max = max_diff, bin_w = (max_diff - 5) / 5
+        e.g. max_diff = 33 -> bin_w = 5.6 -> 5-10.5:1, 10.6-16.1:2, 16.2-21.7:3, 21.8-27.3:4, 27.4-33:5
+    Returns (bin_w, [(range_str, clicks), ...]).
+    """
+    eff_max = Decimal("20") if max_diff <= Decimal("20") else max_diff
+    bin_w = (eff_max - Decimal("5")) / Decimal("5")
+    ranges: list[tuple[str, int]] = []
+    for i in range(5):
+        lo = Decimal("5") + Decimal(i) * bin_w
+        if i < 4:
+            hi = Decimal("5") + Decimal(i + 1) * bin_w - Decimal("0.1")
+        else:
+            hi = eff_max
+        ranges.append((f"{format_clean_num(lo)}-{format_clean_num(hi)}", i + 1))
+    return bin_w, ranges
 
 
 def compute_axp2_arch_step1(
@@ -375,7 +440,8 @@ def compute_axp2_arch_step1(
             diffs_clicks[t] = (val - ref_l_val) * Decimal("10")
 
     max_diff = max((abs(d) for d in diffs_clicks.values()), default=Decimal("0"))
-    bin_w = Decimal("3") if max_diff <= Decimal("20") else (max_diff - Decimal("5")) / Decimal("5")
+    max_diff_teeth = [t for t in arch_teeth if t in diffs_clicks and max_diff > 0 and abs(diffs_clicks[t]) == max_diff]
+    bin_w, bin_ranges = build_axp2_bin_ranges(max_diff)
 
     xc1: dict[str, str] = {}
     for t, d in diffs_clicks.items():
@@ -387,8 +453,14 @@ def compute_axp2_arch_step1(
 
     canting_diff = abs(ref_r_val - ref_l_val) if (ref_r and ref_l) else Decimal("0")
     return {
-        "xc1": xc1, "max_diff": max_diff, "bin_w": bin_w,
-        "canting_diff": canting_diff, "canting_alert": canting_diff >= Decimal("1.0"),
+        "xc1": xc1,
+        "diffs_clicks": diffs_clicks,
+        "max_diff": max_diff,
+        "max_diff_teeth": max_diff_teeth,
+        "bin_w": bin_w,
+        "bin_ranges": bin_ranges,
+        "canting_diff": canting_diff,
+        "canting_alert": canting_diff >= Decimal("1.0"),
     }
 
 
@@ -422,7 +494,6 @@ def compute_axp2_totals_and_warnings(
     present = [t for t in arch_teeth if t in ie_map and t not in erup]
     for i in range(len(present) - 1):
         t1, t2 = present[i], present[i + 1]
-        # Only compare truly adjacent slots on the arch
         if abs(arch_teeth.index(t1) - arch_teeth.index(t2)) != 1:
             continue
         diff = abs(sum_signed.get(t1, Decimal("0")) - sum_signed.get(t2, Decimal("0")))
@@ -518,23 +589,92 @@ def compute_axp4_bl(
 
 
 # ==========================================
-# 7. AXP 5 & ERUPTION VISUAL OVERLAYS / PDF FIELDS
+# 7. AXP 2 BOXES, ERUPTION & AXP 5 OVERLAYS / PDF FIELDS
 # ==========================================
+def draw_axp2_bin_box_on_canvas(
+    c: rl_canvas.Canvas,
+    x0: float,
+    y0: float,
+    width: float,
+    height: float,
+    arch_key: str,
+    step1_info: dict,
+):
+    """Draw a compact color-coded Diff-to-Click range box on Page 1 next to AXP 2 summary."""
+    meta = AXP2_ARCH_COLORS[arch_key]
+    r, g, b = meta["rgb"]
+    hr, hg, hb = meta["hdr_rgb"]
+
+    max_diff = step1_info.get("max_diff", Decimal("0"))
+    bin_ranges = step1_info.get("bin_ranges", [])
+    max_teeth = step1_info.get("max_diff_teeth", [])
+
+    # Outer box
+    c.saveState()
+    c.setFillColor(Color(1, 1, 1))
+    c.setStrokeColor(Color(r, g, b))
+    c.setLineWidth(0.9)
+    c.rect(x0, y0, width, height, stroke=1, fill=1)
+
+    # Row layout: 1 title header + 1 subheader (Diff | Click) + 5 range rows = 7 rows
+    row_h = height / 7.0
+    split_x = x0 + width * 0.66
+
+    # Title header row (top)
+    y_title = y0 + height - row_h
+    c.setFillColor(Color(hr, hg, hb))
+    c.rect(x0, y_title, width, row_h, stroke=1, fill=1)
+    c.setFillColor(Color(r, g, b))
+    c.setFont("Helvetica-Bold", 5.8)
+    tooth_tag = f" ({','.join(max_teeth[:2])})" if max_teeth else ""
+    c.drawCentredString(x0 + width / 2.0, y_title + 2.5, f"{meta['pdf_title']} Max:{format_clean_num(max_diff)}{tooth_tag}")
+
+    # Subheader row (Diff | Click)
+    y_sub = y_title - row_h
+    c.setStrokeColor(Color(r, g, b, alpha=0.55))
+    c.setLineWidth(0.45)
+    c.line(x0, y_sub, x0 + width, y_sub)
+    c.line(split_x, y0, split_x, y_title)
+
+    c.setFillColor(Color(r, g, b))
+    c.setFont("Helvetica-Bold", 5.5)
+    c.drawCentredString((x0 + split_x) / 2.0, y_sub + 2.3, "Diff")
+    c.drawCentredString((split_x + x0 + width) / 2.0, y_sub + 2.3, "Click")
+
+    # 5 bin rows
+    c.setFont("Helvetica-Bold", 5.8)
+    for idx, (rng_str, clicks) in enumerate(bin_ranges):
+        ry = y_sub - (idx + 1) * row_h
+        if idx < 4:
+            c.setStrokeColor(Color(r, g, b, alpha=0.35))
+            c.setLineWidth(0.35)
+            c.line(x0, ry, x0 + width, ry)
+        c.setFillColor(Color(r, g, b))
+        c.drawCentredString((x0 + split_x) / 2.0, ry + 2.3, rng_str)
+        c.drawCentredString((split_x + x0 + width) / 2.0, ry + 2.3, str(clicks))
+
+    c.restoreState()
+
+
 def build_page_overlay_pdf(
     page_idx: int,
     eruption_rects: list[list[float]],
     eruption_teeth_sorted: list[str],
     include_axp5_legend: bool = False,
+    axp2_pdf_info: dict | None = None,
+    max_diff_rects: dict[str, list[list[float]]] | None = None,
     page_w: float = 595.2,
     page_h: float = 841.8,
 ) -> bytes | None:
     """
     Create a transparent vector overlay for Page 1 or Page 2:
-      - Translucent soft-lavender tint over Eruption/Pontic tooth columns (visible even in static viewers/print)
-      - Compact Eruption legend badge at bottom-right footer
-      - Compact AXP 5 Color Key legend on Page 2
+      - Translucent soft-lavender tint over Eruption/Pontic tooth columns
+      - Page 1: 2 separate color-coded AXP 2 Diff->Click boxes (Upper Red, Lower Blue)
+        + bold Red/Blue border highlight around Max Diff tooth cells
+      - Page 2: Compact AXP 5 Color Key legend
     """
-    if not eruption_rects and not include_axp5_legend:
+    has_p1_extras = (page_idx == 0 and (axp2_pdf_info or any((max_diff_rects or {}).values())))
+    if not eruption_rects and not include_axp5_legend and not has_p1_extras:
         return None
 
     buf = io.BytesIO()
@@ -551,11 +691,9 @@ def build_page_overlay_pdf(
             c.rect(x0, y0, x1 - x0, y1 - y0, stroke=1, fill=1)
         c.restoreState()
 
-        # Footer badge on bottom-right so reviewer immediately knows what lavender means
         badge_txt = f"Eruption / Pontic (No XC): {', '.join(eruption_teeth_sorted)}"
         c.saveState()
         c.setFont("Helvetica-Bold", 7.0)
-        # Small lavender swatch box + text aligned right at y=15 (same line as AA. 010 footer)
         tw = c.stringWidth(badge_txt, "Helvetica-Bold", 7.0)
         rx = 559.0
         swatch_x = rx - tw - 11.0
@@ -567,7 +705,28 @@ def build_page_overlay_pdf(
         c.drawRightString(rx, 15.0, badge_txt)
         c.restoreState()
 
-    # 2. AXP 5 Color Key legend on Page 2
+    # 2. Page 1: 2 separate AXP 2 Diff->Click boxes (Upper = Red, Lower = Blue) + Max Diff cell borders
+    if page_idx == 0:
+        if axp2_pdf_info:
+            if "U" in axp2_pdf_info:
+                draw_axp2_bin_box_on_canvas(c, 390.0, 290.0, 81.5, 64.5, "U", axp2_pdf_info["U"])
+            if "L" in axp2_pdf_info:
+                draw_axp2_bin_box_on_canvas(c, 476.5, 290.0, 81.5, 64.5, "L", axp2_pdf_info["L"])
+
+        if max_diff_rects:
+            for arch_key in ("U", "L"):
+                rects = max_diff_rects.get(arch_key) or []
+                if not rects:
+                    continue
+                r, g, b = AXP2_ARCH_COLORS[arch_key]["rgb"]
+                c.saveState()
+                c.setStrokeColor(Color(r, g, b))
+                c.setLineWidth(1.6)
+                for x0, y0, x1, y1 in rects:
+                    c.rect(x0 - 0.4, y0 - 0.4, (x1 - x0) + 0.8, (y1 - y0) + 0.8, stroke=1, fill=0)
+                c.restoreState()
+
+    # 3. AXP 5 Color Key legend on Page 2
     if include_axp5_legend:
         c.setFont("Helvetica-Bold", 5.8)
         lx_leg, ly_leg = 216.0, 560.0
@@ -829,12 +988,15 @@ def fill_pdf_bytes(
     red_fields: set[str] | None = None,
     axp5_entries: dict[str, list[dict]] | None = None,
     eruption_teeth: set[str] | None = None,
+    axp2_pdf_info: dict | None = None,
 ) -> bytes:
     """
     Populate fillable PDF:
       - Auto-fit AXP 4 font size to 7pt so rotation directions (M/D) never clip
       - Color >15 deg rotation fields RED
-      - Highlight Eruption / Pontic tooth columns in soft lavender (both /MK /BG + vector overlay + footer badge)
+      - Highlight Eruption / Pontic tooth columns in soft lavender
+      - Draw 2 separate AXP 2 Diff->Click boxes (Upper Red, Lower Blue) on Page 1
+        + bold Red/Blue border around Max Diff tooth cells
       - Add editable color-coded AcroForm fields for ALL 26 AXP 5 contacts
     """
     writer = pypdf.PdfWriter(clone_from=template_source)
@@ -845,6 +1007,10 @@ def fill_pdf_bytes(
     erup_set = eruption_teeth or set()
     erup_sorted = sorted(erup_set, key=lambda x: (UPPER_TEETH + LOWER_TEETH).index(x)) if erup_set else []
     erup_rects_by_page: dict[int, list[list[float]]] = {0: [], 1: []}
+
+    u_max_teeth = set((axp2_pdf_info or {}).get("U", {}).get("max_diff_teeth", []))
+    l_max_teeth = set((axp2_pdf_info or {}).get("L", {}).get("max_diff_teeth", []))
+    max_diff_rects: dict[str, list[list[float]]] = {"U": [], "L": []}
 
     tooth_field_re = re.compile(r"^(?:axp1_|axp2_IE_|axp4_crown_).*_([1-4][1-8])$")
 
@@ -865,6 +1031,17 @@ def fill_pdf_bytes(
             elif name in red_set:
                 annot[NameObject("/DA")] = TextStringObject("/Helv 7 Tf 1 0 0 rg")
 
+            # Collect Max Diff End-result cell rects on Page 1 for Red (U) / Blue (L) border highlight
+            if pidx == 0:
+                if name.startswith("axp2_IE_U_end_result_"):
+                    t = name.rsplit("_", 1)[-1]
+                    if t in u_max_teeth:
+                        max_diff_rects["U"].append([float(v) for v in annot["/Rect"]])
+                elif name.startswith("axp2_IE_L_end_result_"):
+                    t = name.rsplit("_", 1)[-1]
+                    if t in l_max_teeth:
+                        max_diff_rects["L"].append([float(v) for v in annot["/Rect"]])
+
             # Soft lavender background for Eruption / Pontic tooth columns
             if erup_set:
                 m = tooth_field_re.match(name)
@@ -880,8 +1057,13 @@ def fill_pdf_bytes(
                     mk[NameObject("/BG")] = ArrayObject([FloatObject(r), FloatObject(g), FloatObject(b)])
                     annot[NameObject("/MK")] = mk
 
-    # Merge vector overlays (Eruption column tint + footer badge on P1 & P2; AXP 5 legend on P2)
-    p1_ov = build_page_overlay_pdf(0, erup_rects_by_page[0], erup_sorted, include_axp5_legend=False)
+    # Merge vector overlays
+    p1_ov = build_page_overlay_pdf(
+        0, erup_rects_by_page[0], erup_sorted,
+        include_axp5_legend=False,
+        axp2_pdf_info=axp2_pdf_info,
+        max_diff_rects=max_diff_rects,
+    )
     if p1_ov:
         writer.pages[0].merge_page(pypdf.PdfReader(io.BytesIO(p1_ov)).pages[0])
 
@@ -900,8 +1082,47 @@ def fill_pdf_bytes(
 
 
 # ==========================================
-# 9. STREAMLIT UI
+# 9. STREAMLIT UI HELPERS
 # ==========================================
+def render_axp2_bin_box_html(arch_key: str, step1_info: dict) -> str:
+    """Render a color-coded Diff-to-Click range card (Upper = Red, Lower = Blue)."""
+    meta = AXP2_ARCH_COLORS[arch_key]
+    col = meta["hex"]
+    bg = meta["bg_hex"]
+    hdr = meta["hdr_hex"]
+
+    max_diff = step1_info.get("max_diff", Decimal("0"))
+    bin_w = step1_info.get("bin_w", Decimal("3"))
+    max_teeth = step1_info.get("max_diff_teeth", [])
+    bin_ranges = step1_info.get("bin_ranges", [])
+    teeth_label = f" (ซี่ {', '.join(max_teeth)})" if max_teeth else ""
+
+    rows_html = "".join(
+        f'<tr>'
+        f'<td style="padding:4px 10px; border-top:1px solid {col}33; text-align:center; font-weight:700; color:{col};">{rng}</td>'
+        f'<td style="padding:4px 10px; border-top:1px solid {col}33; border-left:1px solid {col}33; text-align:center; font-weight:700; color:{col};">{clk}</td>'
+        f'</tr>'
+        for rng, clk in bin_ranges
+    )
+
+    return (
+        f'<div style="border:2px solid {col}; border-radius:10px; overflow:hidden; background:{bg}; margin-bottom:10px;">'
+        f'  <div style="background:{hdr}; padding:7px 12px; border-bottom:1.5px solid {col}; color:{col}; font-weight:700; font-size:0.92rem;">'
+        f'    {meta["label"]} — Max Diff: {format_clean_num(max_diff)} คลิก{teeth_label} | ขนาดช่วง: {format_clean_num(bin_w)} คลิก'
+        f'  </div>'
+        f'  <table style="width:100%; border-collapse:collapse; background:#ffffff; font-size:0.9rem;">'
+        f'    <thead>'
+        f'      <tr style="background:{bg}; color:{col};">'
+        f'        <th style="padding:5px 10px; text-align:center; width:62%;">Diff (คลิก)</th>'
+        f'        <th style="padding:5px 10px; border-left:1px solid {col}33; text-align:center; width:38%;">จำนวนคลิก</th>'
+        f'      </tr>'
+        f'    </thead>'
+        f'    <tbody>{rows_html}</tbody>'
+        f'  </table>'
+        f'</div>'
+    )
+
+
 def render_contact_popover(cid: str):
     entries = st.session_state.axp5_entries.get(cid, [])
     btn_label = f"➕ {cid}" if not entries else f"✏️ {cid} ({len(entries)})"
@@ -947,25 +1168,35 @@ def render_contact_popover(cid: str):
             st.rerun()
 
 
-def style_eruption_cols(df: pd.DataFrame, eruption_teeth: set[str], red_rot_teeth: set[str] | None = None):
+def style_eruption_cols(
+    df: pd.DataFrame,
+    eruption_teeth: set[str],
+    red_rot_teeth: set[str] | None = None,
+    max_diff_teeth: set[str] | None = None,
+    max_diff_color: str | None = None,
+):
     red_rot = red_rot_teeth or set()
+    max_set = max_diff_teeth or set()
 
     def _style_col(col):
         if col.name in eruption_teeth:
             return [f"background-color: {ERUPTION_BG_HEX}; color: {ERUPTION_TEXT_HEX};" for _ in col]
-        if red_rot and col.name in red_rot:
-            return [
-                "color: red; font-weight: bold" if idx in ("End result Rot", "XC Rot", "New mod Rot") else ""
-                for idx in col.index
-            ]
-        return ["" for _ in col]
+        styles = []
+        for idx in col.index:
+            s = ""
+            if red_rot and col.name in red_rot and idx in ("End result Rot", "XC Rot", "New mod Rot"):
+                s += "color: red; font-weight: bold;"
+            if max_set and max_diff_color and col.name in max_set and idx in ("End result", "Diff (คลิก)"):
+                s += f"border: 2.5px solid {max_diff_color}; color: {max_diff_color}; font-weight: bold;"
+            styles.append(s)
+        return styles
 
     return df.style.apply(_style_col, axis=0)
 
 
 def main():
     st.set_page_config(
-        page_title="AA010 Xtra Correction Chart — Full AXP App (v7)",
+        page_title="AA010 Xtra Correction Chart — Full AXP App (v8)",
         page_icon="🦷",
         layout="wide",
     )
@@ -973,8 +1204,8 @@ def main():
     if "axp5_entries" not in st.session_state:
         st.session_state.axp5_entries = {}
 
-    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v7)")
-    st.caption("รองรับการระบุซี่ Eruption / กระเปาะกลวง (งด XC ทุกขั้นตอน + ไฮไลต์สีม่วงอ่อนใน PDF) • AXP 1 + 2 + 4 + 5")
+    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v8)")
+    st.caption("AXP 2 แสดงตารางช่วงคลิกแยก 2 กล่อง (บนสีแดง / ล่างสีน้ำเงิน) + ไฮไลต์กรอบซี่ Max Diff ทั้งในแอปและ PDF • Eruption • AXP 1–5")
 
     default_template = "AA010_Xtra_Correction_Chart_Fillable.pdf"
     with st.sidebar:
@@ -1062,7 +1293,7 @@ def main():
 
     tab1, tab2, tab4, tab5 = st.tabs([
         "AXP 1: Root M-D / B-L",
-        "AXP 2: I-E (3 ขั้น + Warning)",
+        "AXP 2: I-E (3 ขั้น + ช่วงคลิก)",
         "AXP 4: Crown B-L & Rotation",
         "AXP 5: Fake IPR & Space (แก้ต่อใน PDF ได้)",
     ])
@@ -1105,12 +1336,27 @@ def main():
         u_step1 = compute_axp2_arch_step1(UPPER_TEETH, ie_map, ("16", "17"), ("26", "27"), UPPER_INCISORS, u_avg_in, eruption_teeth)
         l_step1 = compute_axp2_arch_step1(LOWER_TEETH, ie_map, ("46", "47"), ("36", "37"), LOWER_INCISORS, l_avg_in, eruption_teeth)
 
+        # 2 separate Diff->Click range boxes (Upper = Red, Lower = Blue) — always shown separately
+        st.markdown("#### ตารางแบ่งช่วงคลิก I-E (แยกฟันบนสีแดง / ฟันล่างสีน้ำเงิน)")
+        b_col_u, b_col_l = st.columns(2)
+        with b_col_u:
+            st.markdown(render_axp2_bin_box_html("U", u_step1), unsafe_allow_html=True)
+        with b_col_l:
+            st.markdown(render_axp2_bin_box_html("L", l_step1), unsafe_allow_html=True)
+
         axp2_results = {}
         for arch_key, title, teeth, st1, centrals in [
             ("U", "ฟันบน (18 – 28)", UPPER_TEETH, u_step1, ("11", "21")),
             ("L", "ฟันล่าง (48 – 38)", LOWER_TEETH, l_step1, ("41", "31")),
         ]:
-            st.markdown(f"**{title}** — Max Diff: `{st1['max_diff']:.0f}` คลิก | ขนาดช่วง: `{st1['bin_w']:.1f}` คลิก")
+            arch_col = AXP2_ARCH_COLORS[arch_key]["hex"]
+            max_teeth_str = ", ".join(st1["max_diff_teeth"]) if st1["max_diff_teeth"] else "-"
+            st.markdown(
+                f'<div style="color:{arch_col}; font-weight:700; margin-top:8px;">'
+                f'■ {title} — Max Diff: {format_clean_num(st1["max_diff"])} คลิก (ซี่ {max_teeth_str}) | ขนาดช่วง: {format_clean_num(st1["bin_w"])} คลิก'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
             if st1["canting_alert"]:
                 st.warning(f"📐 ตรวจพบ Canting ({arch_key}): ซี่ 6 ซ้าย-ขวาต่างกัน {st1['canting_diff']:.1f} mm (≥ 1.0 mm)")
 
@@ -1125,8 +1371,24 @@ def main():
             xc3_dict = {t: ("" if t in eruption_teeth else str(edited.loc["XC ขั้น 3 (กรอกเอง)", t] or "").strip()) for t in teeth}
             sum_xc, new_mod, warns = compute_axp2_totals_and_warnings(teeth, ie_map, xc1_dict, xc2_dict, xc3_dict, centrals, eruption_teeth)
 
-            res_df = pd.DataFrame({t: [sum_xc.get(t, ""), new_mod.get(t, "")] for t in teeth}, index=["รวม XC", "New mod"])
-            st.dataframe(style_eruption_cols(res_df, eruption_teeth), use_container_width=True)
+            diffs_row = [
+                (format_clean_num(abs(st1["diffs_clicks"][t])) if t in st1["diffs_clicks"] else "")
+                for t in teeth
+            ]
+            res_df = pd.DataFrame({
+                t: [ie_map.get(t, ""), diffs_row[i], sum_xc.get(t, ""), new_mod.get(t, "")]
+                for i, t in enumerate(teeth)
+            }, index=["End result", "Diff (คลิก)", "รวม XC", "New mod"])
+
+            st.dataframe(
+                style_eruption_cols(
+                    res_df,
+                    eruption_teeth,
+                    max_diff_teeth=set(st1["max_diff_teeth"]),
+                    max_diff_color=arch_col,
+                ),
+                use_container_width=True,
+            )
             for w in warns:
                 st.error(w)
 
@@ -1222,10 +1484,11 @@ def main():
             template_source, p1_vals, p2_vals, red_fields,
             axp5_entries=st.session_state.axp5_entries,
             eruption_teeth=eruption_teeth,
+            axp2_pdf_info={"U": u_step1, "L": l_step1},
         )
         safe_id = re.sub(r"[^A-Za-z0-9ก-๙_-]+", "_", (hn or pt_name or "Chart")).strip("_")
         st.download_button(
-            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v7 — รองรับซี่ Eruption)",
+            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v8 — ตารางช่วงคลิก I-E แยก 2 สี)",
             data=pdf_bytes,
             file_name=f"AA010_Xtra_Correction_{safe_id}.pdf",
             mime="application/pdf",
