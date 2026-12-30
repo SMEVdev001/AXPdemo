@@ -179,7 +179,7 @@ def map_tooth_to_fdi(token: str) -> str | None:
 # 2. CLINCHECK CLIPBOARD PARSER
 # ==========================================
 ROW_PATTERNS = {
-    "ie": re.compile(r"^extrusion\s*/?\s*intrusion", re.I),
+    "ie": re.compile(r"^(?:extrusion\s*/?\s*intrusion|intrusion\s*/?\s*extrusion)", re.I),
     "rel_ie": re.compile(r"^relative\s+ext", re.I),
     "bl": re.compile(r"^translation.*(buccal|b/l)", re.I),
     "md": re.compile(r"^translation.*(mesial|m/d)", re.I),
@@ -243,16 +243,23 @@ def parse_clincheck_table(raw_text: str) -> dict[str, dict[str, str]]:
 def parse_signed(val_str: str, pos_dir: str, neg_dir: str) -> Decimal | None:
     if not val_str:
         return None
-    s = str(val_str).strip().upper()
+    s = str(val_str).strip().upper().replace(",", ".").replace("−", "-")
+    s = re.sub(r"\s*MM\.?$", "", s)
     if not s or s == "-":
         return None
     if s in ("0", "0.0", "0.00"):
         return Decimal("0")
+    # Support both "0.3 E" and "E 0.3"
     m = re.match(rf"^([+-]?\d+(?:\.\d+)?)\s*([{pos_dir}{neg_dir}])?$", s)
-    if not m:
-        return None
-    num = Decimal(m.group(1))
-    d = m.group(2)
+    if m:
+        num = Decimal(m.group(1))
+        d = m.group(2)
+    else:
+        m2 = re.match(rf"^([{pos_dir}{neg_dir}])\s*([+-]?\d+(?:\.\d+)?)$", s)
+        if not m2:
+            return None
+        d = m2.group(1)
+        num = Decimal(m2.group(2))
     if d == neg_dir:
         return -abs(num)
     if d == pos_dir:
@@ -397,6 +404,26 @@ def compute_ie_average(val_a: str, val_b: str) -> str:
     if b is not None:
         return format_signed(b, "E", "I", trunc1=True, show_zero=True)
     return ""
+
+
+def select_best_ie_map(root_data: dict, crown_data: dict) -> dict[str, str]:
+    """Prefer whichever table (Root or Crown) actually has non-zero I-E values."""
+    r_ie = root_data.get("ie") or {}
+    c_ie = crown_data.get("ie") or {}
+    if r_ie and _row_has_nonzero(list(r_ie.values())):
+        return r_ie
+    if c_ie and _row_has_nonzero(list(c_ie.values())):
+        return c_ie
+    return r_ie or c_ie or {}
+
+
+def pick_ie_ref(ie_map: dict[str, str], candidates: tuple[str, ...], eruption_teeth: set[str] | None = None) -> tuple[str, str]:
+    """Pick first available non-eruption reference tooth (e.g. 16 -> 17) and its I-E value."""
+    erup = eruption_teeth or set()
+    for t in candidates:
+        if t in ie_map and t not in erup:
+            return t, ie_map[t]
+    return candidates[0], ""
 
 
 def build_axp2_bin_ranges(max_diff: Decimal) -> tuple[Decimal, list[tuple[str, int]]]:
@@ -950,7 +977,7 @@ def build_all_pdf_fields(
     p1["axp2_sum_L_36"] = ie_summary.get("36", "")
     p1["axp2_sum_L_avg"] = ie_summary.get("l_avg", "")
 
-    ie_map = root_data.get("ie") or crown_data.get("ie") or {}
+    ie_map = select_best_ie_map(root_data, crown_data)
     for arch, teeth, res in [("U", UPPER_TEETH, axp2_u), ("L", LOWER_TEETH, axp2_l)]:
         for t in teeth:
             if t in ie_map:
@@ -1209,7 +1236,7 @@ def style_eruption_cols(
 
 def main():
     st.set_page_config(
-        page_title="AA010 Xtra Correction Chart — Full AXP App (v9)",
+        page_title="AA010 Xtra Correction Chart — Full AXP App (v9.1)",
         page_icon="🦷",
         layout="wide",
     )
@@ -1217,7 +1244,7 @@ def main():
     if "axp5_entries" not in st.session_state:
         st.session_state.axp5_entries = {}
 
-    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v9)")
+    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v9.1)")
     st.caption("รองรับซี่ฟันทั้งแบบ UR/UL/LR/LL, 1.1/2.1 และ 11/21 (รวมฟันน้ำนม 5.5/URE) • AXP 2 แยก 2 กล่อง • Eruption • AXP 1–5")
 
     default_template = "AA010_Xtra_Correction_Chart_Fillable.pdf"
@@ -1298,11 +1325,36 @@ def main():
     crown_data = parse_clincheck_table(crown_raw)
 
     axp1_res = compute_axp1(root_data["md"], root_data["bl"], extract_upper, extract_lower, eruption_teeth)
-    ie_map = root_data.get("ie") or crown_data.get("ie") or {}
-    auto_u16, auto_u26 = ie_map.get("16", ""), ie_map.get("26", "")
-    auto_l46, auto_l36 = ie_map.get("46", ""), ie_map.get("36", "")
+    ie_map = select_best_ie_map(root_data, crown_data)
+    u_ref_r, auto_u16 = pick_ie_ref(ie_map, ("16", "17"), eruption_teeth)
+    u_ref_l, auto_u26 = pick_ie_ref(ie_map, ("26", "27"), eruption_teeth)
+    l_ref_r, auto_l46 = pick_ie_ref(ie_map, ("46", "47"), eruption_teeth)
+    l_ref_l, auto_l36 = pick_ie_ref(ie_map, ("36", "37"), eruption_teeth)
     auto_u_avg = compute_ie_average(auto_u16, auto_u26)
     auto_l_avg = compute_ie_average(auto_l46, auto_l36)
+
+    # Sync I-E summary widgets whenever pasted table or eruption selection changes
+    ie_src_sig = (u_ref_r, auto_u16, u_ref_l, auto_u26, l_ref_r, auto_l46, l_ref_l, auto_l36)
+    if st.session_state.get("_ie_src_sig") != ie_src_sig:
+        st.session_state["ie_u16_in"] = auto_u16
+        st.session_state["ie_u26_in"] = auto_u26
+        st.session_state["ie_u_avg_in"] = auto_u_avg
+        st.session_state["ie_l46_in"] = auto_l46
+        st.session_state["ie_l36_in"] = auto_l36
+        st.session_state["ie_l_avg_in"] = auto_l_avg
+        st.session_state["_ie_src_sig"] = ie_src_sig
+
+    def _recalc_u_avg():
+        st.session_state["ie_u_avg_in"] = compute_ie_average(
+            st.session_state.get("ie_u16_in", ""),
+            st.session_state.get("ie_u26_in", ""),
+        )
+
+    def _recalc_l_avg():
+        st.session_state["ie_l_avg_in"] = compute_ie_average(
+            st.session_state.get("ie_l46_in", ""),
+            st.session_state.get("ie_l36_in", ""),
+        )
 
     tab1, tab2, tab4, tab5 = st.tabs([
         "AXP 1: Root M-D / B-L",
@@ -1332,14 +1384,14 @@ def main():
     with tab2:
         st.markdown("#### ตารางสรุป Average for step 1B (ตัดทศนิยม 1 ตำแหน่ง ไม่ปัด)")
         s1, s2, s3 = st.columns(3)
-        u16_in = s1.text_input("U: 16 =", value=auto_u16)
-        u26_in = s2.text_input("U: 26 =", value=auto_u26)
-        u_avg_in = s3.text_input("U: Average for step 1B", value=auto_u_avg)
+        u16_in = s1.text_input(f"U: {u_ref_r} =", key="ie_u16_in", on_change=_recalc_u_avg)
+        u26_in = s2.text_input(f"U: {u_ref_l} =", key="ie_u26_in", on_change=_recalc_u_avg)
+        u_avg_in = s3.text_input("U: Average for step 1B", key="ie_u_avg_in")
 
         s4, s5, s6 = st.columns(3)
-        l46_in = s4.text_input("L: 46 =", value=auto_l46)
-        l36_in = s5.text_input("L: 36 =", value=auto_l36)
-        l_avg_in = s6.text_input("L: Average for step 1B", value=auto_l_avg)
+        l46_in = s4.text_input(f"L: {l_ref_r} =", key="ie_l46_in", on_change=_recalc_l_avg)
+        l36_in = s5.text_input(f"L: {l_ref_l} =", key="ie_l36_in", on_change=_recalc_l_avg)
+        l_avg_in = s6.text_input("L: Average for step 1B", key="ie_l_avg_in")
 
         ie_summary = {
             "16": u16_in, "26": u26_in, "u_avg": u_avg_in,
@@ -1501,7 +1553,7 @@ def main():
         )
         safe_id = re.sub(r"[^A-Za-z0-9ก-๙_-]+", "_", (hn or pt_name or "Chart")).strip("_")
         st.download_button(
-            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v9 — รองรับซี่ฟันทั้ง UR/UL และ 1.1/2.1)",
+            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v9.1 — แก้ I-E Average + รองรับซี่ฟันทุกแบบ)",
             data=pdf_bytes,
             file_name=f"AA010_Xtra_Correction_{safe_id}.pdf",
             mime="application/pdf",
