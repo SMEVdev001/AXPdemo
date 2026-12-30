@@ -146,19 +146,32 @@ def compute_contact_net_summary(items: list[dict]) -> str | None:
 
 
 def map_tooth_to_fdi(token: str) -> str | None:
+    """
+    Convert ClinCheck tooth notation to 2-digit FDI chart slot (11-48).
+    Supports:
+      - Palmer/Quadrant: UR6, UL1, LR3, LL4, URE, ULC (optional space/dot, e.g. UR 6, UR.6)
+      - FDI without dot: 16, 21, 43, 34, 55, 63, 75, 85
+      - FDI with dot:    1.6, 2.1, 4.3, 3.4, 5.5, 6.3, 7.5, 8.5
+    """
     t = token.strip().upper()
     if not t:
         return None
-    m = re.fullmatch(r"(UR|UL|LR|LL)([1-8])", t)
+    # Palmer permanent: UR6, UR 6, UR.6
+    m = re.fullmatch(r"(UR|UL|LR|LL)[\s.\-]?([1-8])", t)
     if m:
         return QUADRANT_PREFIX[m.group(1)] + m.group(2)
-    m = re.fullmatch(r"(UR|UL|LR|LL)([A-E])", t)
+    # Palmer primary: URE, UR E, UR.E
+    m = re.fullmatch(r"(UR|UL|LR|LL)[\s.\-]?([A-E])", t)
     if m:
         return QUADRANT_PREFIX[m.group(1)] + PRIMARY_LETTER_TO_NUM[m.group(2)]
-    if re.fullmatch(r"[1-4][1-8]", t):
-        return t
-    if re.fullmatch(r"[5-8][1-5]", t):
-        return FDI_PRIMARY_TO_PERM[t[0]] + t[1]
+    # FDI permanent (with or without dot): 11-48 or 1.1-4.8
+    m = re.fullmatch(r"([1-4])\.?([1-8])", t)
+    if m:
+        return m.group(1) + m.group(2)
+    # FDI primary (with or without dot): 51-85 or 5.1-8.5 -> mapped to permanent slot
+    m = re.fullmatch(r"([5-8])\.?([1-5])", t)
+    if m:
+        return FDI_PRIMARY_TO_PERM[m.group(1)] + m.group(2)
     return None
 
 
@@ -196,10 +209,10 @@ def parse_clincheck_table(raw_text: str) -> dict[str, dict[str, str]]:
         parts = [p.strip() for p in ln.split("\t")]
         if len(parts) < 2:
             continue
-        if parts[0].lower().startswith("teeth"):
+        if parts[0].lower().startswith(("teeth", "tooth")):
             tooth_cols = [map_tooth_to_fdi(tok) for tok in parts[1:]]
             continue
-        if not tooth_cols:
+        if not tooth_cols and not any(pat.search(parts[0]) for pat in ROW_PATTERNS.values()):
             mapped = [map_tooth_to_fdi(tok) for tok in parts[1:]]
             if sum(1 for x in mapped if x is not None) >= 4:
                 tooth_cols = mapped
@@ -1196,7 +1209,7 @@ def style_eruption_cols(
 
 def main():
     st.set_page_config(
-        page_title="AA010 Xtra Correction Chart — Full AXP App (v8)",
+        page_title="AA010 Xtra Correction Chart — Full AXP App (v9)",
         page_icon="🦷",
         layout="wide",
     )
@@ -1204,8 +1217,8 @@ def main():
     if "axp5_entries" not in st.session_state:
         st.session_state.axp5_entries = {}
 
-    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v8)")
-    st.caption("AXP 2 แสดงตารางช่วงคลิกแยก 2 กล่อง (บนสีแดง / ล่างสีน้ำเงิน) + ไฮไลต์กรอบซี่ Max Diff ทั้งในแอปและ PDF • Eruption • AXP 1–5")
+    st.title("🦷 AA010 Xtra Correction Chart — AXP Auto-Calculator (v9)")
+    st.caption("รองรับซี่ฟันทั้งแบบ UR/UL/LR/LL, 1.1/2.1 และ 11/21 (รวมฟันน้ำนม 5.5/URE) • AXP 2 แยก 2 กล่อง • Eruption • AXP 1–5")
 
     default_template = "AA010_Xtra_Correction_Chart_Fillable.pdf"
     with st.sidebar:
@@ -1488,7 +1501,7 @@ def main():
         )
         safe_id = re.sub(r"[^A-Za-z0-9ก-๙_-]+", "_", (hn or pt_name or "Chart")).strip("_")
         st.download_button(
-            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v8 — ตารางช่วงคลิก I-E แยก 2 สี)",
+            label="📥 ดาวน์โหลดไฟล์ PDF ฉบับสมบูรณ์ (v9 — รองรับซี่ฟันทั้ง UR/UL และ 1.1/2.1)",
             data=pdf_bytes,
             file_name=f"AA010_Xtra_Correction_{safe_id}.pdf",
             mime="application/pdf",
